@@ -12029,8 +12029,49 @@ and compile_prim_invocation (env : E.t) ae p es at =
     compile_array_load env ae (Arr.element_type env e1.note.Note.typ)
       (compile_array_index env ae e1 e2)
   | IdxUnsafePrim, [e1; e2] ->
-    compile_array_load env ae (Arr.element_type env e1.note.Note.typ)
-      (compile_array_index_unsafe env ae e1 e2)
+    let elem_typ = Arr.element_type env e1.note.Note.typ in
+    let sr2, idx_code = compile_exp env ae e2 in
+    begin match sr2 with
+    | SR.Const (Const.Lit (Const.BigInt n))
+      when Big_int.sign_big_int n >= 0 && Big_int.is_int_big_int n ->
+      (* Constant index: emit the fixed element offset directly, without
+         materializing array or index locals. *)
+      let k = Int64.of_int (Big_int.int_of_big_int n) in
+      let offset =
+        Int64.add ptr_unskew
+          (Int64.mul (Int64.add Arr.header_size k) Arr.element_size)
+      in
+      let array_code = compile_exp_vanilla env ae e1 in
+      let code =
+        array_code ^^
+        idx_code ^^
+        Tagged.load_forwarding_pointer env ^^
+        begin match Type.normalize (Type.as_immut elem_typ) with
+        | Type.Prim Type.Nat8 ->
+          G.i (Load {ty = I64Type; align = 0;
+                     offset = Int64.add offset 7L;
+                     sz = Some Wasm_exts.Types.(Pack8, ZX)}) ^^
+          TaggedSmallWord.msb_adjust Type.Nat8
+        | _ ->
+          G.i (Load {ty = I64Type; align = 3; offset; sz = None})
+        end
+      in
+      let sr =
+        match Type.normalize (Type.as_immut elem_typ) with
+        | Type.Prim Type.Nat8 -> SR.UnboxedWord64 Type.Nat8
+        | _ -> SR.Vanilla
+      in
+      sr, code
+    | _ ->
+      let addr_code =
+        compile_exp_vanilla env ae e1 ^^
+        idx_code ^^
+        StackRep.adjust env sr2 SR.Vanilla ^^
+        BitTagged.untag __LINE__ env Type.Nat ^^
+        Arr.unsafe_idx env
+      in
+      compile_array_load env ae elem_typ addr_code
+    end
   (* NB: all these operations assume a valid array offset fits in a compact bignum *)
   | NextArrayOffset, [e] ->
     let one_untagged = Int64.shift_left 1L (64 - BitTagged.ubits_of Type.Int) in
