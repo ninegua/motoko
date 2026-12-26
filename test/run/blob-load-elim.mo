@@ -82,3 +82,35 @@ func loopFrom(b : Blob, o : Nat) : Nat64 {
 
 assert loopFrom(data, 0) == 0x0807060504030201;
 assert loopFrom(data, 8) == 0;
+
+let data16 : Blob = "\01\02\03\04\05\06\07\08\09\0A\0B\0C\0D\0E\0F\10";
+
+// The constant offset of the index is folded into the load offset, so the
+// address is computed as (base + o) with the same prefix as a load at o.
+// CHECK-LABEL: func $load32At8
+// CHECK: local.get $b
+// CHECK: i64.load offset=9
+// CHECK: i64.const 25
+// CHECK: i64.add
+// CHECK: local.get $o
+// CHECK-NOT: i64.const 8
+// CHECK: i32.load offset=8
+func load32At8(b : Blob, o : Nat) : Nat32 {
+  assert (o + 12 <= b.size());
+  Prim.blobLoadNat32(b, o + 8)
+};
+
+assert load32At8(data16, 4) == 0x100F0E0D;
+
+// CHECK-LABEL: func $load32At8Checked
+// CHECK: i32.load offset=8
+func load32At8Checked(b : Blob, o : Nat) : Nat32 {
+  if o < 10 {
+    Prim.blobLoadNat32(b, o + 8)
+  } else {
+    0
+  }
+};
+
+assert load32At8Checked(data16, 4) == 0x100F0E0D;
+assert load32At8Checked(data16, 20) == 0;

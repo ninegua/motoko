@@ -8,8 +8,9 @@
     `blobLoadNat64` to load little-endian words from a `Blob`.
 
   * perf: eliminate redundant bounds checks on `Prim.blobLoadNat*` when the
-    load is proven to fit within the `Blob`, and avoid boxed offset conversion
-    when the offset is proven small.
+    load is proven to fit within the `Blob`, avoid boxed offset conversion
+    when the offset is proven small, and fold constant index offsets into the
+    load immediate so the base-plus-index address can be shared.
 
   * perf: provably compact `Nat` additions, subtractions and comparisons compile
     to direct `i64` instructions, including loop conditions and assertions
