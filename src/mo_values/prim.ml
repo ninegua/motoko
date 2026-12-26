@@ -324,14 +324,18 @@ let prim trap =
                             (let a, b = Value.as_blob a, Value.as_blob b in
                              if a = b then 0 else if a < b then -1 else 1)))
      | _ -> assert false)
-  | ("blobLoadNat8" | "blobLoadNat16" | "blobLoadNat32" | "blobLoadNat64" as p) ->
+  | ("blobLoadNat8" | "blobLoadNat16" | "blobLoadNat32" | "blobLoadNat64"
+    | "blobLoadNat8Unsafe" | "blobLoadNat16Unsafe"
+    | "blobLoadNat32Unsafe" | "blobLoadNat64Unsafe" as p) ->
     fun _ v k ->
       (match Value.as_tup v with
       | [b; o] ->
         let s = Value.as_blob b in
         let width = match p with
-          | "blobLoadNat8" -> 1 | "blobLoadNat16" -> 2
-          | "blobLoadNat32" -> 4 | _ -> 8
+          | "blobLoadNat8" | "blobLoadNat8Unsafe" -> 1
+          | "blobLoadNat16" | "blobLoadNat16Unsafe" -> 2
+          | "blobLoadNat32" | "blobLoadNat32Unsafe" -> 4
+          | _ -> 8
         in
         let off = Int.to_big_int (as_int o) in
         let len = Big_int.big_int_of_int (String.length s) in
@@ -346,9 +350,9 @@ let prim trap =
                      (Big_int.big_int_of_int (Char.code s.[i + j]))
           done;
           k (match p with
-             | "blobLoadNat8" -> Nat8 (Nat8.of_big_int !acc)
-             | "blobLoadNat16" -> Nat16 (Nat16.of_big_int !acc)
-             | "blobLoadNat32" -> Nat32 (Nat32.of_big_int !acc)
+             | "blobLoadNat8" | "blobLoadNat8Unsafe" -> Nat8 (Nat8.of_big_int !acc)
+             | "blobLoadNat16" | "blobLoadNat16Unsafe" -> Nat16 (Nat16.of_big_int !acc)
+             | "blobLoadNat32" | "blobLoadNat32Unsafe" -> Nat32 (Nat32.of_big_int !acc)
              | _ -> Nat64 (Nat64.of_big_int !acc))
       | _ -> assert false)
   | "text_iter" -> fun _ v k ->

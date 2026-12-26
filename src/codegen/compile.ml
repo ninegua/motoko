@@ -4080,7 +4080,7 @@ module Blob = struct
 
   (* Load a little-endian Nat8/16/32/64 from a blob at byte offset [idx],
      with a bounds check. *)
-  let load env ty get_blob get_idx =
+  let load env ~checked ty get_blob get_idx =
     let width, load =
       match ty with
       | Type.Nat8 ->
@@ -4101,13 +4101,15 @@ module Blob = struct
          G.i (Load {ty = I64Type; align = 0; offset = 0L; sz = None}))
       | _ -> assert false
     in
-    get_blob ^^ len env ^^ compile_unboxed_const width ^^
-    compile_comparison I64Op.LtU ^^
-    E.then_trap_with env "Blob index out of bounds" ^^
-    get_idx ^^
-    get_blob ^^ len env ^^ compile_sub_const width ^^
-    compile_comparison I64Op.GtU ^^
-    E.then_trap_with env "Blob index out of bounds" ^^
+    (if checked then
+      get_blob ^^ len env ^^ compile_unboxed_const width ^^
+      compile_comparison I64Op.LtU ^^
+      E.then_trap_with env "Blob index out of bounds" ^^
+      get_idx ^^
+      get_blob ^^ len env ^^ compile_sub_const width ^^
+      compile_comparison I64Op.GtU ^^
+      E.then_trap_with env "Blob index out of bounds"
+     else G.nop) ^^
     get_blob ^^ payload_ptr_unskewed env ^^
     get_idx ^^
     G.i (Binary (Wasm_exts.Values.I64 I64Op.Add)) ^^
@@ -12633,12 +12635,18 @@ and compile_prim_invocation (env : E.t) ae p es at =
   | OtherPrim "blob_iter_next", [e] ->
     SR.UnboxedWord64 Type.Nat8, (* ! *)
     compile_exp_vanilla env ae e ^^ Blob.iter_next env
-  | OtherPrim ("blobLoadNat8" | "blobLoadNat16" | "blobLoadNat32" | "blobLoadNat64" as p), [e0; e1] ->
-    let ty = match p with
-      | "blobLoadNat8" -> Type.Nat8
-      | "blobLoadNat16" -> Type.Nat16
-      | "blobLoadNat32" -> Type.Nat32
-      | _ -> Type.Nat64
+  | OtherPrim ("blobLoadNat8" | "blobLoadNat16" | "blobLoadNat32" | "blobLoadNat64"
+                | "blobLoadNat8Unsafe" | "blobLoadNat16Unsafe"
+                | "blobLoadNat32Unsafe" | "blobLoadNat64Unsafe" as p), [e0; e1] ->
+    let ty, checked = match p with
+      | "blobLoadNat8" -> Type.Nat8, true
+      | "blobLoadNat16" -> Type.Nat16, true
+      | "blobLoadNat32" -> Type.Nat32, true
+      | "blobLoadNat64" -> Type.Nat64, true
+      | "blobLoadNat8Unsafe" -> Type.Nat8, false
+      | "blobLoadNat16Unsafe" -> Type.Nat16, false
+      | "blobLoadNat32Unsafe" -> Type.Nat32, false
+      | _ -> Type.Nat64, false
     in
     let sr = match ty with
       | Type.Nat32 -> SR.UnboxedWord32 ty
@@ -12649,9 +12657,12 @@ and compile_prim_invocation (env : E.t) ae p es at =
     let (set_idx, get_idx) = new_local env "idx" in
     compile_exp_vanilla env ae e0 ^^ set_blob ^^
     compile_exp_vanilla env ae e1 ^^
-    BigNum.to_word64_with env (Blob.lit env Tagged.T "Blob index out of bounds") ^^
+    (if checked then
+       BigNum.to_word64_with env (Blob.lit env Tagged.T "Blob index out of bounds")
+     else
+       BigNum.truncate_to_word64 env) ^^
     set_idx ^^
-    Blob.load env ty get_blob get_idx
+    Blob.load env ~checked ty get_blob get_idx
 
   | OtherPrim "lsh_Nat", [e1; e2] ->
     SR.Vanilla,
