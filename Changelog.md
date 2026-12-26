@@ -4,6 +4,9 @@
 
 * motoko (`moc`)
 
+  * perf: `Nat32` and `Int32` array elements are loaded and stored directly as
+    `i32` words, and checked `+`/`-` compile to native `i32` instructions.
+
   * perf: `Prim.arrayCopy` calls with statically known array types skip runtime
     argument classification and use a direct bounds check and `memory.copy`.
 

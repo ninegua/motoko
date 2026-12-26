@@ -7052,7 +7052,7 @@ let rec can_be_pointer typ nested_optional =
   | Opt t -> (if nested_optional then true else (can_be_pointer t true))
   (* under an option, `null` stands for `?null`, a heap-allocated `Some` box *)
   | Prim Null -> nested_optional
-  | Prim (Bool | Char | Nat8 | Nat16 | Int8 | Int16) | Non | Tup [] -> false
+  | Prim (Bool | Char | Nat8 | Nat16 | Int8 | Int16 | Nat32 | Int32) | Non | Tup [] -> false
   | _ -> true)
 
 let potential_pointer typ : bool =
@@ -11632,6 +11632,52 @@ let pow_word_rep ty =
   | Type.Int32 -> I32Type, G.i (Convert (I64 I64Op.ExtendSI32)), G.i (Convert (I32 I32Op.WrapI64))
   | _ -> I64Type, TaggedSmallWord.lsb_adjust ty, TaggedSmallWord.msb_adjust ty
 
+let compile_Nat32_add env =
+  let (set_b, get_b) = new_local32 env "b" in
+  let (set_a, get_a) = new_local32 env "a" in
+  let (set_res, get_res) = new_local32 env "res" in
+  set_b ^^ set_a ^^
+  get_a ^^ get_b ^^ G.i (Binary (Wasm_exts.Values.I32 I32Op.Add)) ^^ set_res ^^
+  get_res ^^ get_a ^^ compile_comparison_32 I32Op.LtU ^^
+  E.then_trap_with env "arithmetic overflow" ^^
+  get_res
+
+let compile_Nat32_sub env =
+  let (set_b, get_b) = new_local32 env "b" in
+  let (set_a, get_a) = new_local32 env "a" in
+  set_b ^^ set_a ^^
+  get_a ^^ get_b ^^ compile_comparison_32 I32Op.LtU ^^
+  E.then_trap_with env "arithmetic overflow" ^^
+  get_a ^^ get_b ^^ G.i (Binary (Wasm_exts.Values.I32 I32Op.Sub))
+
+let compile_Int32_add env =
+  let (set_b, get_b) = new_local32 env "b" in
+  let (set_a, get_a) = new_local32 env "a" in
+  let (set_res, get_res) = new_local32 env "res" in
+  set_b ^^ set_a ^^
+  get_a ^^ get_b ^^ G.i (Binary (Wasm_exts.Values.I32 I32Op.Add)) ^^ set_res ^^
+  get_a ^^ get_res ^^ G.i (Binary (Wasm_exts.Values.I32 I32Op.Xor)) ^^
+  get_b ^^ get_res ^^ G.i (Binary (Wasm_exts.Values.I32 I32Op.Xor)) ^^
+  G.i (Binary (Wasm_exts.Values.I32 I32Op.And)) ^^
+  compile_const_32 0l ^^
+  compile_comparison_32 I32Op.LtS ^^
+  E.then_trap_with env "arithmetic overflow" ^^
+  get_res
+
+let compile_Int32_sub env =
+  let (set_b, get_b) = new_local32 env "b" in
+  let (set_a, get_a) = new_local32 env "a" in
+  let (set_res, get_res) = new_local32 env "res" in
+  set_b ^^ set_a ^^
+  get_a ^^ get_b ^^ G.i (Binary (Wasm_exts.Values.I32 I32Op.Sub)) ^^ set_res ^^
+  get_a ^^ get_b ^^ G.i (Binary (Wasm_exts.Values.I32 I32Op.Xor)) ^^
+  get_a ^^ get_res ^^ G.i (Binary (Wasm_exts.Values.I32 I32Op.Xor)) ^^
+  G.i (Binary (Wasm_exts.Values.I32 I32Op.And)) ^^
+  compile_const_32 0l ^^
+  compile_comparison_32 I32Op.LtS ^^
+  E.then_trap_with env "arithmetic overflow" ^^
+  get_res
+
 (* The first returned StackRep is for the arguments (expected), the second for the results (produced) *)
 let compile_binop env t op : SR.t * SR.t * G.t =
   if t = Type.Non then SR.Vanilla, SR.Unreachable, G.i Unreachable else
@@ -11644,10 +11690,10 @@ let compile_binop env t op : SR.t * SR.t * G.t =
   | Type.(Prim (Nat32|Int32)),                WMulOp -> G.i (Binary (Wasm_exts.Values.I32 I32Op.Mul))
   | Type.(Prim Nat32),                        WPowOp -> TaggedSmallWord.compile_nat32_power env
   | Type.(Prim Int32),                        WPowOp -> TaggedSmallWord.compile_int32_power env
-  | Type.(Prim Int32),                        AddOp -> compile_Int32_kernel env "add" I64Op.Add
-  | Type.(Prim Nat32),                        AddOp -> compile_Nat32_kernel env "add" I64Op.Add
-  | Type.(Prim Int32),                        SubOp -> compile_Int32_kernel env "sub" I64Op.Sub
-  | Type.(Prim Nat32),                        SubOp -> compile_Nat32_kernel env "sub" I64Op.Sub
+  | Type.(Prim Int32),                        AddOp -> compile_Int32_add env
+  | Type.(Prim Nat32),                        AddOp -> compile_Nat32_add env
+  | Type.(Prim Int32),                        SubOp -> compile_Int32_sub env
+  | Type.(Prim Nat32),                        SubOp -> compile_Nat32_sub env
   | Type.(Prim Int32),                        MulOp -> compile_Int32_kernel env "mul" I64Op.Mul
   | Type.(Prim Nat32),                        MulOp -> compile_Nat32_kernel env "mul" I64Op.Mul
   | Type.(Prim Nat32),                        DivOp -> G.i (Binary (Wasm_exts.Values.I32 I32Op.DivU))
@@ -11990,18 +12036,32 @@ let rec compile_lexp (env : E.t) ae lexp : G.t * SR.t * G.t =
     SR.Vanilla,
     Tagged.write_with_barrier env
   | IdxLE (e1, e2) ->
-    compile_array_index env ae e1 e2,
-    SR.Vanilla,
-    store_ptr
+    begin match Type.normalize (Type.as_immut (Arr.element_type env e1.note.Note.typ)) with
+    | Type.Prim (Type.Nat32 | Type.Int32 as pty) ->
+      compile_array_index env ae e1 e2,
+      SR.UnboxedWord32 pty,
+      G.i (Store {ty = I32Type; align = 2; offset = 5L; sz = None})
+    | _ ->
+      compile_array_index env ae e1 e2,
+      SR.Vanilla,
+      store_ptr
+    end
   | IdxUnsafeLE (e1, e2) when potential_pointer (Arr.element_type env e1.note.Note.typ) ->
     compile_array_index_unsafe env ae e1 e2 ^^
     compile_add_const ptr_unskew,
     SR.Vanilla,
     Tagged.write_with_barrier env
   | IdxUnsafeLE (e1, e2) ->
-    compile_array_index_unsafe env ae e1 e2,
-    SR.Vanilla,
-    store_ptr
+    begin match Type.normalize (Type.as_immut (Arr.element_type env e1.note.Note.typ)) with
+    | Type.Prim (Type.Nat32 | Type.Int32 as pty) ->
+      compile_array_index_unsafe env ae e1 e2,
+      SR.UnboxedWord32 pty,
+      G.i (Store {ty = I32Type; align = 2; offset = 5L; sz = None})
+    | _ ->
+      compile_array_index_unsafe env ae e1 e2,
+      SR.Vanilla,
+      store_ptr
+    end
   | DotLE (e, n) when potential_pointer (Object.field_type env e.note.Note.typ n) ->
     compile_exp_vanilla env ae e ^^
     (* Only real objects have mutable fields, no need to branch on the tag *)
@@ -12066,6 +12126,12 @@ and compile_array_load env ae elem_typ addr_code =
       G.i (Load {ty = I64Type; align = 0; offset = 8L;
                  sz = Some Wasm_exts.Types.(Pack8, ZX)}) ^^
       TaggedSmallWord.msb_adjust Type.Nat8
+    | Type.Prim (Type.Nat32 | Type.Int32 as pty) ->
+      (* The payload of Nat32/Int32 sits in the high 32 bits of the tagged
+         word; load it directly from offset 4 of the element. *)
+      SR.UnboxedWord32 pty,
+      addr_code ^^
+      G.i (Load {ty = I32Type; align = 2; offset = 5L; sz = None})
     | _ ->
       SR.Vanilla, addr_code ^^ load_ptr
 
@@ -12260,6 +12326,9 @@ and compile_prim_invocation (env : E.t) ae p es at =
                      offset = Int64.add offset 7L;
                      sz = Some Wasm_exts.Types.(Pack8, ZX)}) ^^
           TaggedSmallWord.msb_adjust Type.Nat8
+        | Type.Prim (Type.Nat32 | Type.Int32) ->
+          G.i (Load {ty = I32Type; align = 2;
+                     offset = Int64.add offset 4L; sz = None})
         | _ ->
           G.i (Load {ty = I64Type; align = 3; offset; sz = None})
         end
@@ -12267,6 +12336,7 @@ and compile_prim_invocation (env : E.t) ae p es at =
       let sr =
         match Type.normalize (Type.as_immut elem_typ) with
         | Type.Prim Type.Nat8 -> SR.UnboxedWord64 Type.Nat8
+        | Type.Prim (Type.Nat32 | Type.Int32 as pty) -> SR.UnboxedWord32 pty
         | _ -> SR.Vanilla
       in
       sr, code
@@ -12317,6 +12387,13 @@ and compile_prim_invocation (env : E.t) ae p es at =
         offset = Int64.add (Int64.mul Arr.header_size 8L) 8L;
         sz = Some Wasm_exts.Types.(Pack8, ZX)}) ^^
       TaggedSmallWord.msb_adjust Type.Nat8
+    | Type.Prim (Type.Nat32 | Type.Int32 as pty) ->
+      SR.UnboxedWord32 pty,
+      addr ^^
+      G.i (Load {
+        ty = I32Type; align = 2;
+        offset = Int64.add (Int64.mul Arr.header_size 8L) 5L;
+        sz = None})
     | _ ->
       SR.Vanilla,
       addr ^^
@@ -13348,10 +13425,8 @@ and compile_prim_invocation (env : E.t) ae p es at =
 
   | OtherPrim "performanceCounter", [e] ->
     (SR.UnboxedWord64 Type.Nat64),
-    compile_exp_as env ae (SR.UnboxedWord64 Type.Nat32) e ^^
-    (* the counter type sits in the high bits of the word; move it down,
-       as `performance_counter` takes the low 32 bits *)
-    TaggedSmallWord.lsb_adjust Type.Nat32 ^^
+    compile_exp_as env ae (SR.UnboxedWord32 Type.Nat32) e ^^
+    G.i (Convert (Wasm_exts.Values.I64 I64Op.ExtendUI32)) ^^
     IC.performance_counter env
 
   | OtherPrim "trap", [e] ->
