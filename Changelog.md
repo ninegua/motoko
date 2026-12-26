@@ -4,6 +4,9 @@
 
 * motoko (`moc`)
 
+  * feat: add `Prim.blobLoadNat8`, `blobLoadNat16`, `blobLoadNat32` and
+    `blobLoadNat64` to load little-endian words from a `Blob`.
+
   * perf: `Nat32` and `Int32` array elements are loaded and stored directly as
     `i32` words, and checked `+`/`-` compile to native `i32` instructions.
 
