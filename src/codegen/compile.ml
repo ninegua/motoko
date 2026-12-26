@@ -12655,12 +12655,27 @@ and compile_prim_invocation (env : E.t) ae p es at =
     sr,
     let (set_blob, get_blob) = new_local env "blob" in
     let (set_idx, get_idx) = new_local env "idx" in
+    let sr1, idx_code = compile_exp env ae e1 in
+    let idx_code, set_idx =
+      match sr1 with
+      | SR.Const (Const.Lit (Const.BigInt n))
+        when Big_int.sign_big_int n >= 0 && Big_int.is_int_big_int n ->
+        ( idx_code ^^
+          compile_unboxed_const (Int64.of_int (Big_int.int_of_big_int n)),
+          set_idx )
+      | _ ->
+        ( idx_code ^^
+          StackRep.adjust env sr1 SR.Vanilla ^^
+          (if checked then
+             BigNum.to_word64_with env (Blob.lit env Tagged.T "Blob index out of bounds")
+           else
+             (* The bounds proof guarantees the offset fits in the compact Nat
+                range, hence is a tagged scalar. *)
+             BitTagged.untag __LINE__ env Type.Nat),
+          set_idx )
+    in
     compile_exp_vanilla env ae e0 ^^ set_blob ^^
-    compile_exp_vanilla env ae e1 ^^
-    (if checked then
-       BigNum.to_word64_with env (Blob.lit env Tagged.T "Blob index out of bounds")
-     else
-       BigNum.truncate_to_word64 env) ^^
+    idx_code ^^
     set_idx ^^
     Blob.load env ~checked ty get_blob get_idx
 

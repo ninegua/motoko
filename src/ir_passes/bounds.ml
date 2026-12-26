@@ -39,9 +39,15 @@ type arr_ref = {
   len : Big_int.big_int option;
 }
 
+type exp_bound = {
+  bnd : bound;
+  vars : SS.t;
+}
+
 type state = {
   vals : interval SM.t;
   arrs : arr_ref SM.t;
+  exprs : exp_bound SM.t;
 }
 
 let zero = Big_int.zero_big_int
@@ -144,7 +150,64 @@ let rec arr_ref_of_exp state e =
     arr_ref_of_exp state e1
   | _ -> { key = None; len = None }
 
+let min_upper state old_b new_b =
+  match old_b, new_b with
+  | Top, b -> b
+  | b, Top -> b
+  | _ ->
+    let old_b = normalize_bound state old_b in
+    let new_b = normalize_bound state new_b in
+    match old_b, new_b with
+    | KConst a, KConst b -> KConst (min_big a b)
+    | Sym (k1, c1), Sym (k2, c2) when k1 = k2 ->
+      Sym (k1, min_big c1 c2)
+    | KConst a, Sym (k, c) | Sym (k, c), KConst a ->
+      if Big_int.le_big_int a c then KConst a else Sym (k, c)
+    | _ -> old_b
+
+let rec expr_shape e =
+  match e.it with
+  | VarE (_, id) -> Some ("v:" ^ id, SS.singleton id)
+  | LitE (NatLit n) ->
+    Some ("n:" ^ Big_int.string_of_big_int (Numerics.Nat.to_big_int n), SS.empty)
+  | LitE _ -> None
+  | PrimE (CastPrim _, [e1]) -> expr_shape e1
+  | PrimE (UnPrim (_, Op.PosOp), [e1]) -> expr_shape e1
+  | PrimE (OtherPrim ("array_len" | "blob_size"), [e0]) ->
+    begin match expr_shape e0 with
+    | Some (k, v) -> Some ("len(" ^ k ^ ")", v)
+    | None -> None
+    end
+  | PrimE (BinPrim (t, op), [e1; e2]) when is_nat_or_int t ->
+    begin match op, expr_shape e1, expr_shape e2 with
+    | Op.AddOp, Some (k1, v1), Some (k2, v2) ->
+      let key =
+        if k1 <= k2 then "(" ^ k1 ^ "+" ^ k2 ^ ")"
+        else "(" ^ k2 ^ "+" ^ k1 ^ ")"
+      in
+      Some (key, SS.union v1 v2)
+    | Op.SubOp, Some (k1, v1), Some (k2, v2) ->
+      Some ("(" ^ k1 ^ "-" ^ k2 ^ ")", SS.union v1 v2)
+    | Op.ModOp, Some (k1, v1), Some (k2, v2) ->
+      Some ("(" ^ k1 ^ "%" ^ k2 ^ ")", SS.union v1 v2)
+    | _ -> None
+    end
+  | _ -> None
+
 let rec eval_interval state e =
+  let iv = eval_interval_unchecked state e in
+  let hi =
+    match expr_shape e with
+    | Some (key, _) ->
+      begin match SM.find_opt key state.exprs with
+      | Some eb -> min_upper state iv.hi eb.bnd
+      | None -> iv.hi
+      end
+    | None -> iv.hi
+  in
+  { iv with hi }
+
+and eval_interval_unchecked state e =
   match e.it with
   | VarE (_, id) ->
     begin match SM.find_opt id state.vals with
@@ -228,14 +291,23 @@ let int_const_of_exp state e =
   | _ -> None
 
 let purge_key state k =
+  let fix_b = function
+    | Sym (k', _) when k' = k -> Top
+    | b -> b
+  in
   let fix iv =
-    let fix_b = function
-      | Sym (k', _) when k' = k -> Top
-      | b -> b
-    in
     { lo = fix_b iv.lo; hi = fix_b iv.hi }
   in
-  { state with vals = SM.map fix state.vals }
+  let exprs =
+    SM.fold (fun key eb acc ->
+      if SS.mem k eb.vars then acc
+      else
+        match fix_b eb.bnd with
+        | Top -> acc
+        | bnd -> SM.add key { eb with bnd } acc
+    ) state.exprs SM.empty
+  in
+  { state with vals = SM.map fix state.vals; exprs }
 
 let invalidate_mutables state mutable_ids =
   let ids =
@@ -251,10 +323,16 @@ let invalidate_mutables state mutable_ids =
     in
     SM.fold (fun _ iv acc ->
       add_bound (add_bound acc iv.lo) iv.hi) state.vals acc
+    |> fun acc ->
+    SM.fold (fun _ eb acc -> add_bound acc eb.bnd) state.exprs acc
   in
   let vals = SM.filter (fun id _ -> not (SS.mem id mutable_ids)) state.vals in
   let arrs = SM.filter (fun id _ -> not (SS.mem id mutable_ids)) state.arrs in
-  let st = { vals; arrs } in
+  let exprs =
+    SM.filter (fun _ eb ->
+      SS.is_empty (SS.inter eb.vars mutable_ids)) state.exprs
+  in
+  let st = { vals; arrs; exprs } in
   SS.fold (fun id st -> purge_key st id) ids st
 
 type saved = {
@@ -272,7 +350,7 @@ let rebind state id new_val new_arr =
   let arrs = SM.remove id st.arrs in
   let vals = match new_val with Some v -> SM.add id v vals | None -> vals in
   let arrs = match new_arr with Some a -> SM.add id a arrs | None -> arrs in
-  (saved, { vals; arrs })
+  (saved, { st with vals; arrs })
 
 let restore state saved =
   let st = purge_key state saved.saved_id in
@@ -286,7 +364,7 @@ let restore state saved =
     | Some a -> SM.add saved.saved_id a st.arrs
     | None -> st.arrs
   in
-  { vals; arrs }
+  { st with vals; arrs }
 
 let restore_all state saved =
   List.fold_left restore state saved
@@ -349,13 +427,26 @@ let join_state s1 s2 =
     | Some r1, Some r2 -> Some (join_arr_ref r1 r2)
     | _ -> None
   ) s1.arrs s2.arrs in
-  { vals; arrs }
+  let exprs = SM.merge (fun _ e1 e2 ->
+    match e1, e2 with
+    | Some e1, Some e2 ->
+      begin match join_bound e1.bnd e2.bnd with
+      | Top -> None
+      | bnd -> Some { e1 with bnd }
+      end
+    | _ -> None
+  ) s1.exprs s2.exprs in
+  { vals; arrs; exprs }
 
 let eq_interval i1 i2 = eq_bound i1.lo i2.lo && eq_bound i1.hi i2.hi
 
+let eq_exp_bound e1 e2 =
+  eq_bound e1.bnd e2.bnd && SS.equal e1.vars e2.vars
+
 let state_equal s1 s2 =
   SM.equal eq_interval s1.vals s2.vals &&
-  SM.equal eq_arr_ref s1.arrs s2.arrs
+  SM.equal eq_arr_ref s1.arrs s2.arrs &&
+  SM.equal eq_exp_bound s1.exprs s2.exprs
 
 let widen_bound old_b new_b =
   if eq_bound old_b new_b then old_b
@@ -390,30 +481,38 @@ let widen_state old_s new_s =
     | Some r1, Some r2 -> Some (widen_arr_ref r1 r2)
     | _ -> None
   ) old_s.arrs new_s.arrs in
-  { vals; arrs }
+  let exprs = SM.merge (fun _ e1 e2 ->
+    match e1, e2 with
+    | Some e1, Some e2 when eq_exp_bound e1 e2 -> Some e1
+    | _ -> None
+  ) old_s.exprs new_s.exprs in
+  { vals; arrs; exprs }
 
 let top_state s =
   {
     vals = SM.map (fun _ -> { lo = Top; hi = Top }) s.vals;
     arrs = SM.map (fun _ -> { key = None; len = None }) s.arrs;
+    exprs = SM.empty;
   }
 
-let min_upper state old_b new_b =
-  match old_b, new_b with
-  | Top, b -> b
-  | b, Top -> b
-  | _ ->
-    let old_b = normalize_bound state old_b in
-    let new_b = normalize_bound state new_b in
-    match old_b, new_b with
-    | KConst a, KConst b -> KConst (min_big a b)
-    | Sym (k1, c1), Sym (k2, c2) when k1 = k2 ->
-      Sym (k1, min_big c1 c2)
-    | KConst a, Sym (k, c) | Sym (k, c), KConst a ->
-      if Big_int.le_big_int a c then KConst a else Sym (k, c)
-    | _ -> old_b
-
 let rec refine_upper state e upper =
+  let state = refine_upper_base state e upper in
+  if upper = Top then state else
+  match expr_shape e with
+  | None -> state
+  | Some (key, vars) ->
+    let old =
+      match SM.find_opt key state.exprs with
+      | Some eb -> eb.bnd
+      | None -> Top
+    in
+    let bnd = min_upper state old upper in
+    begin match bnd with
+    | Top -> { state with exprs = SM.remove key state.exprs }
+    | _ -> { state with exprs = SM.add key { bnd; vars } state.exprs }
+    end
+
+and refine_upper_base state e upper =
   if upper = Top then state else
   match e.it with
   | VarE (_, id) ->
@@ -848,7 +947,7 @@ let rec walk_exp env st e =
         let s2 = purge_key s1 id in
         let vals = SM.remove id s2.vals in
         let arrs = SM.remove id s2.arrs in
-        ({ e with it = DefineE (id, mut, e1') }, Some { vals; arrs })
+        ({ e with it = DefineE (id, mut, e1') }, Some { s2 with vals; arrs })
       end
     | FuncE (x, sort, c, tbs, args, typs, body) ->
       let sanitized = invalidate_mutables s env.mutable_ids in
@@ -972,7 +1071,7 @@ and apply_assign env state le rhs =
       let arr = make_arr_binding id (Some rhs) st in
       let vals = SM.remove id st.vals in
       let arrs = SM.add id arr st.arrs in
-      { vals; arrs }
+      { st with vals; arrs }
     else
       let st = purge_key state id in
       let iv =
@@ -981,7 +1080,7 @@ and apply_assign env state le rhs =
       in
       let vals = SM.add id iv st.vals in
       let arrs = SM.remove id st.arrs in
-      { vals; arrs }
+      { st with vals; arrs }
   | DotLE _ -> invalidate_mutables state env.mutable_ids
   | IdxLE _ | IdxUnsafeLE _ -> state
 
@@ -1089,7 +1188,7 @@ let transform (cu, flavor) =
   let cu = Inline_blob.transform cu in
   let mutable_ids = collect_mutables cu in
   let env = { mutable_ids; exits = SM.empty; rewrite = true } in
-  let empty = { vals = SM.empty; arrs = SM.empty } in
+  let empty = { vals = SM.empty; arrs = SM.empty; exprs = SM.empty } in
   let walk_decs_top st ds =
     List.fold_left (fun (ds_acc, st) d ->
       match st with
