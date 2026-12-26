@@ -299,6 +299,27 @@ and eval_interval_unchecked state e =
         | _ -> Top
       in
       { lo = KConst zero; hi }
+    | Op.DivOp when is_nat ->
+      (* For a Nat numerator and non-zero divisor, the quotient is bounded
+         by the numerator. A zero divisor traps before producing a value. *)
+      { lo = KConst zero; hi = normalize_bound state i1.hi }
+    | Op.MulOp when is_nat ->
+      let abs_upper b =
+        match normalize_bound state b with
+        | KConst n when Big_int.ge_big_int n zero -> Some n
+        | Sym (_, c) ->
+          let u = Big_int.add_big_int max_array_len c in
+          if Big_int.ge_big_int u zero then Some u else None
+        | _ -> None
+      in
+      begin match abs_upper i1.hi, abs_upper i2.hi with
+      | Some a, Some b ->
+        let p = Big_int.mult_big_int a b in
+        if Big_int.lt_big_int p compact_nat_limit then
+          { lo = KConst zero; hi = KConst p }
+        else { lo = KConst zero; hi = Top }
+      | _ -> { lo = KConst zero; hi = Top }
+      end
     | _ -> default_interval (typ e)
     end
   | _ -> default_interval (typ e)
@@ -630,6 +651,8 @@ type env = {
   mutable_ids : SS.t;
   exits : state option ref SM.t;
   rewrite : bool;
+  unsafe_assigns : SS.t ref;
+  nat_var_candidates : (string * exp) list ref;
 }
 
 let prim_invalidates = function
@@ -831,6 +854,10 @@ let rec walk_exp env st e =
         begin match st2 with
         | None -> ({ e with it = AssignE (le', e2') }, None)
         | Some s2 ->
+          (match le'.it with
+           | VarLE id when env.rewrite && not e2'.note.Note.compact_nat ->
+             env.unsafe_assigns := SS.add id !(env.unsafe_assigns)
+           | _ -> ());
           let s3 = apply_assign env s2 le' e2' in
           ({ e with it = AssignE (le', e2') }, Some s3)
         end
@@ -1136,6 +1163,8 @@ and walk_dec env st d =
       end
     | VarD (id, typ, e) ->
       let e', st1 = walk_exp env (Some s) e in
+      (if env.rewrite && is_nat_typ typ && e'.note.Note.compact_nat then
+         env.nat_var_candidates := (id, e') :: !(env.nat_var_candidates));
       begin match st1 with
       | None -> ({ d with it = VarD (id, typ, e') }, None, [])
       | Some s1 ->
@@ -1224,7 +1253,10 @@ and walk_system env st { meta; preupgrade; postupgrade; heartbeat; timer; inspec
 let transform (cu, flavor) =
   let cu = Inline_blob.transform cu in
   let mutable_ids = collect_mutables cu in
-  let env = { mutable_ids; exits = SM.empty; rewrite = true } in
+  let unsafe_assigns = ref SS.empty in
+  let nat_var_candidates = ref [] in
+  let env = { mutable_ids; exits = SM.empty; rewrite = true;
+              unsafe_assigns; nat_var_candidates } in
   let empty = { vals = SM.empty; arrs = SM.empty; exprs = SM.empty } in
   let walk_decs_top st ds =
     List.fold_left (fun (ds_acc, st) d ->
@@ -1269,4 +1301,8 @@ let transform (cu, flavor) =
         ActorU (args_opt, ds', fs, system', t)
       end
   in
+  List.iter (fun (id, e) ->
+    if not (SS.mem id !unsafe_assigns) then
+      e.note <- { e.note with Note.raw_local = true }
+  ) !nat_var_candidates;
   (cu', flavor)

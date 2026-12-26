@@ -16,6 +16,10 @@
     involving bounded values, and array/blob lengths are tagged directly
     instead of going through the bigint conversion helper.
 
+  * perf: proven-bounded `Nat` loop variables and arithmetic (for example
+    `data.size() / 64 * 64` and a `while` counter incremented by 64) are kept
+    as untagged `i64` locals and lowered to `Nat64`-style word operations.
+
   * perf: `Nat32` and `Int32` array elements are loaded and stored directly as
     `i32` words, and checked `+`/`-` compile to native `i32` instructions.
 
