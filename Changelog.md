@@ -16,6 +16,9 @@
     involving bounded values, and array/blob lengths are tagged directly
     instead of going through the bigint conversion helper.
 
+  * perf: `Nat` addition chains are canonicalized to left-associated sums with
+    constant terms last, exposing common subexpressions such as `a + b`.
+
   * perf: proven-bounded `Nat` loop variables and arithmetic (for example
     `data.size() / 64 * 64` and a `while` counter incremented by 64) are kept
     as untagged `i64` locals and lowered to `Nat64`-style word operations.

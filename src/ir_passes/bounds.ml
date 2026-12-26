@@ -840,6 +840,62 @@ let collect_mutables cu =
 
 (* Walking / rewriting *)
 
+(* Canonicalize Nat additions into a left-associated sum with all constant
+   terms collected at the end, e.g. [a + (b + k)] becomes
+   [(a + b) + k]. This preserves evaluation order and exposes [a + b]
+   for common-subexpression elimination. *)
+let reassociate_nat_add state e =
+  let rec flatten e =
+    match e.it with
+    | PrimE (BinPrim (t, Operator.AddOp), [e1; e2]) when is_nat_typ t ->
+      let l1, c1 = flatten e1 in
+      let l2, c2 = flatten e2 in
+      (l1 @ l2, Big_int.add_big_int c1 c2)
+    | LitE (NatLit n) ->
+      ([], Numerics.Nat.to_big_int n)
+    | _ -> ([e], Big_int.zero_big_int)
+  in
+  match e.it with
+  | PrimE (BinPrim (t, Operator.AddOp), [_; _]) when is_nat_typ t ->
+    let terms, const = flatten e in
+    begin match terms with
+    | [] -> e
+    | first :: rest ->
+      let mk_lit n =
+        let node = {
+          it = LitE (NatLit (Numerics.Nat.of_big_int n));
+          at = e.at;
+          note = Note.{ def with
+            typ = e.note.Note.typ;
+            const = true;
+            check_run = e.note.Note.check_run };
+        } in
+        if is_compact_nat_bound state (eval_interval state node).hi then
+          { node with note = { node.note with Note.compact_nat = true } }
+        else node
+      in
+      let mk_add e1 e2 =
+        let node = {
+          it = PrimE (BinPrim (t, Operator.AddOp), [e1; e2]);
+          at = e.at;
+          note = Note.{ def with
+            typ = e.note.Note.typ;
+            eff = e.note.Note.eff;
+            check_run = e.note.Note.check_run };
+        } in
+        if is_compact_nat_bound state (eval_interval state node).hi then
+          { node with note = { node.note with Note.compact_nat = true } }
+        else node
+      in
+      let sum = List.fold_left (fun acc term -> mk_add acc term) first rest in
+      let sum =
+        if Big_int.eq_big_int const zero then sum
+        else mk_add sum (mk_lit const)
+      in
+      { sum with note = e.note }
+    end
+  | _ -> e
+
 let rec walk_exp env st e =
   match st with
   | None -> (e, None)
@@ -956,7 +1012,10 @@ let rec walk_exp env st e =
               end else e'
             else e'
           in
-          (e'', Some s2)
+          let e''' =
+            if env.rewrite then reassociate_nat_add s2 e'' else e''
+          in
+          (e''', Some s2)
         end
       end
     | BlockE (ds, body) ->
