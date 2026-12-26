@@ -11,6 +11,10 @@
     load is proven to fit within the `Blob`, and avoid boxed offset conversion
     when the offset is proven small.
 
+  * perf: provably compact `Nat` additions and comparisons compile to direct
+    `i64` instructions, and array/blob lengths are tagged directly instead of
+    going through the bigint conversion helper.
+
   * perf: `Nat32` and `Int32` array elements are loaded and stored directly as
     `i32` words, and checked `+`/`-` compile to native `i32` instructions.
 

@@ -131,6 +131,25 @@ let is_nat_or_int typ =
   | T.Prim (T.Nat | T.Int) -> true
   | _ -> false
 
+let is_nat_typ typ =
+  match Type.normalize typ with
+  | T.Prim T.Nat -> true
+  | _ -> false
+
+let compact_nat_limit = Big_int.power_int_positive_int 2 61
+
+let is_compact_nat_bound state b =
+  let b = normalize_bound state b in
+  let upper =
+    match b with
+    | Top -> None
+    | KConst n -> Some n
+    | Sym (_, c) -> Some (Big_int.add_big_int max_array_len c)
+  in
+  match upper with
+  | Some n -> Big_int.ge_big_int n zero && Big_int.lt_big_int n compact_nat_limit
+  | None -> false
+
 let rec arr_ref_of_exp state e =
   match e.it with
   | PrimE (ArrayPrim _, es) ->
@@ -794,7 +813,15 @@ let rec walk_exp env st e =
   | Some s ->
     match e.it with
     | VarE _ | LitE _ ->
-      (e, Some s)
+      let e' =
+        if env.rewrite && is_nat_typ e.note.Note.typ &&
+           is_compact_nat_bound s (eval_interval s e).hi
+        then begin
+          e.note <- { e.note with Note.compact_nat = true };
+          e
+        end else e
+      in
+      (e', Some s)
     | AssignE (le, e2) ->
       let le', st1 = walk_lexp env (Some s) le in
       begin match st1 with
@@ -882,7 +909,17 @@ let rec walk_exp env st e =
             if prim_invalidates p then invalidate_mutables s1 env.mutable_ids
             else s1
           in
-          ({ e with it = PrimE (p, es') }, Some s2)
+          let e' = { e with it = PrimE (p, es') } in
+          let e'' =
+            if env.rewrite && is_nat_typ e'.note.Note.typ then
+              let iv = eval_interval s2 e' in
+              if is_compact_nat_bound s2 iv.hi then begin
+                e'.note <- { e'.note with Note.compact_nat = true };
+                e'
+              end else e'
+            else e'
+          in
+          (e'', Some s2)
         end
       end
     | BlockE (ds, body) ->
@@ -1065,7 +1102,7 @@ and walk_lexp env st le =
 and apply_assign env state le rhs =
   match le.it with
   | VarLE id ->
-    let typ = le.note in
+    let typ = Type.as_immut le.note in
     if is_len_typ typ then
       let st = purge_key state id in
       let arr = make_arr_binding id (Some rhs) st in

@@ -4,6 +4,7 @@ type t = {
   typ : Type.typ;
   eff : Type.eff;
   const : bool;
+  compact_nat : bool;
   check_run : int;
 }
 
