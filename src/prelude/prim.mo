@@ -482,6 +482,12 @@ func charIsAlphabetic(c : Char) : Bool = (prim "char_is_alphabetic" : Char -> Bo
 // Blob functions
 
 func blobCompare(b1 : Blob, b2 : Blob) : Int8 = (prim "blob_compare" : (Blob, Blob) -> Int8)(b1, b2);
+// Load little-endian fixed-width Nats from a Blob at a byte offset.
+// Trap if the load extends past the end of the Blob.
+func blobLoadNat8(b : Blob, offset : Nat) : Nat8 = (prim "blobLoadNat8" : (Blob, Nat) -> Nat8)(b, offset);
+func blobLoadNat16(b : Blob, offset : Nat) : Nat16 = (prim "blobLoadNat16" : (Blob, Nat) -> Nat16)(b, offset);
+func blobLoadNat32(b : Blob, offset : Nat) : Nat32 = (prim "blobLoadNat32" : (Blob, Nat) -> Nat32)(b, offset);
+func blobLoadNat64(b : Blob, offset : Nat) : Nat64 = (prim "blobLoadNat64" : (Blob, Nat) -> Nat64)(b, offset);
 func hashBlob(b : Blob) : Nat32 { (prim "crc32Hash" : Blob -> Nat32) b };
 
 // Text conversion

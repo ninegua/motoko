@@ -4076,7 +4076,42 @@ module Blob = struct
       get_idx ^^
       BigNum.to_word64_with env (lit env Tagged.T "Blob index out of bounds") ^^
       idx env
-  )
+    )
+
+  (* Load a little-endian Nat8/16/32/64 from a blob at byte offset [idx],
+     with a bounds check. *)
+  let load env ty get_blob get_idx =
+    let width, load =
+      match ty with
+      | Type.Nat8 ->
+        (1L,
+         G.i (Load {ty = I64Type; align = 0; offset = 0L;
+                    sz = Some Wasm_exts.Types.(Pack8, ZX)}) ^^
+         TaggedSmallWord.msb_adjust Type.Nat8)
+      | Type.Nat16 ->
+        (2L,
+         G.i (Load {ty = I64Type; align = 0; offset = 0L;
+                    sz = Some Wasm_exts.Types.(Pack16, ZX)}) ^^
+         TaggedSmallWord.msb_adjust Type.Nat16)
+      | Type.Nat32 ->
+        (4L,
+         G.i (Load {ty = I32Type; align = 0; offset = 0L; sz = None}))
+      | Type.Nat64 ->
+        (8L,
+         G.i (Load {ty = I64Type; align = 0; offset = 0L; sz = None}))
+      | _ -> assert false
+    in
+    get_blob ^^ len env ^^ compile_unboxed_const width ^^
+    compile_comparison I64Op.LtU ^^
+    E.then_trap_with env "Blob index out of bounds" ^^
+    get_idx ^^
+    get_blob ^^ len env ^^ compile_sub_const width ^^
+    compile_comparison I64Op.GtU ^^
+    E.then_trap_with env "Blob index out of bounds" ^^
+    get_blob ^^ payload_ptr_unskewed env ^^
+    get_idx ^^
+    G.i (Binary (Wasm_exts.Values.I64 I64Op.Add)) ^^
+    load
 
   let dyn_alloc_scratch env =
     let (set_len, get_len) = new_local env "len" in
@@ -12598,6 +12633,25 @@ and compile_prim_invocation (env : E.t) ae p es at =
   | OtherPrim "blob_iter_next", [e] ->
     SR.UnboxedWord64 Type.Nat8, (* ! *)
     compile_exp_vanilla env ae e ^^ Blob.iter_next env
+  | OtherPrim ("blobLoadNat8" | "blobLoadNat16" | "blobLoadNat32" | "blobLoadNat64" as p), [e0; e1] ->
+    let ty = match p with
+      | "blobLoadNat8" -> Type.Nat8
+      | "blobLoadNat16" -> Type.Nat16
+      | "blobLoadNat32" -> Type.Nat32
+      | _ -> Type.Nat64
+    in
+    let sr = match ty with
+      | Type.Nat32 -> SR.UnboxedWord32 ty
+      | _ -> SR.UnboxedWord64 ty
+    in
+    sr,
+    let (set_blob, get_blob) = new_local env "blob" in
+    let (set_idx, get_idx) = new_local env "idx" in
+    compile_exp_vanilla env ae e0 ^^ set_blob ^^
+    compile_exp_vanilla env ae e1 ^^
+    BigNum.to_word64_with env (Blob.lit env Tagged.T "Blob index out of bounds") ^^
+    set_idx ^^
+    Blob.load env ty get_blob get_idx
 
   | OtherPrim "lsh_Nat", [e1; e2] ->
     SR.Vanilla,

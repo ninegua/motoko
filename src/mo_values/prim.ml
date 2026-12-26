@@ -324,6 +324,33 @@ let prim trap =
                             (let a, b = Value.as_blob a, Value.as_blob b in
                              if a = b then 0 else if a < b then -1 else 1)))
      | _ -> assert false)
+  | ("blobLoadNat8" | "blobLoadNat16" | "blobLoadNat32" | "blobLoadNat64" as p) ->
+    fun _ v k ->
+      (match Value.as_tup v with
+      | [b; o] ->
+        let s = Value.as_blob b in
+        let width = match p with
+          | "blobLoadNat8" -> 1 | "blobLoadNat16" -> 2
+          | "blobLoadNat32" -> 4 | _ -> 8
+        in
+        let off = Int.to_big_int (as_int o) in
+        let len = Big_int.big_int_of_int (String.length s) in
+        if Big_int.lt_big_int off Big_int.zero_big_int
+           || Big_int.gt_big_int off (Big_int.sub_big_int len (Big_int.big_int_of_int width))
+        then trap.trap "Blob index out of bounds"
+        else
+          let i = Big_int.int_of_big_int off in
+          let acc = ref Big_int.zero_big_int in
+          for j = width - 1 downto 0 do
+            acc := Big_int.add_big_int (Big_int.shift_left_big_int !acc 8)
+                     (Big_int.big_int_of_int (Char.code s.[i + j]))
+          done;
+          k (match p with
+             | "blobLoadNat8" -> Nat8 (Nat8.of_big_int !acc)
+             | "blobLoadNat16" -> Nat16 (Nat16.of_big_int !acc)
+             | "blobLoadNat32" -> Nat32 (Nat32.of_big_int !acc)
+             | _ -> Nat64 (Nat64.of_big_int !acc))
+      | _ -> assert false)
   | "text_iter" -> fun _ v k ->
     let s = Lib.Utf8.decode (Value.as_text v) in
     let i = Seq.map (fun c -> Char c) (List.to_seq s) in
