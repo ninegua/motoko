@@ -328,6 +328,8 @@ module SR = struct
     | UnboxedWord64 of Type.prim
     (* Nat32 and Int32 as a plain i32 *)
     | UnboxedWord32 of Type.prim
+    (* Compact Nat kept as an untagged i64 *)
+    | UnboxedNat
     | UnboxedFloat64
     | UnboxedFloat32
     | Unreachable
@@ -349,6 +351,7 @@ module SR = struct
     | Vanilla -> I64Type
     | UnboxedWord64 _ -> I64Type
     | UnboxedWord32 _ -> I32Type
+    | UnboxedNat -> I64Type
     | UnboxedFloat64 -> F64Type
     | UnboxedFloat32 -> F32Type
     | UnboxedTuple n -> fatal "to_var_type: UnboxedTuple"
@@ -3186,6 +3189,21 @@ module MakeCompact (Num : BigNumType) : BigNumType = struct
   (* examine the skewed pointer and determine if number fits into ubits *)
   let fits_in_vanilla env = Num.fits_signed_bits env (BitTagged.ubits_of Type.Int)
 
+  let normalize env code =
+    let set_res, get_res = new_local env "res" in
+    code ^^ set_res ^^
+    get_res ^^ fits_in_vanilla env ^^
+    E.if1 I64Type
+      (get_res ^^ Num.truncate_to_word64 env ^^ BitTagged.tag env Type.Int)
+      get_res
+
+  let normalize_vanilla env code =
+    let set_v, get_v = new_local env "v" in
+    code ^^ set_v ^^
+    get_v ^^ BitTagged.if_tagged_scalar env [I64Type]
+      get_v
+      (normalize env get_v)
+
   let clear_tag env = BitTagged.clear_tag env Type.Int
 
   (* A variant of BitTagged.can_tag that works on signed i64 *)
@@ -3329,15 +3347,15 @@ module MakeCompact (Num : BigNumType) : BigNumType = struct
           G.i (Binary (Wasm_exts.Values.I64 I64Op.Shl)) ^^
           BitTagged.tag env Type.Int
         end
-        begin
+        (normalize env begin
           get_n ^^ Num.from_word64 env ^^
           get_amount ^^
           Num.compile_lsh env
-        end
+        end)
       end
-      begin
+      (normalize env begin
         get_n ^^ get_amount ^^ Num.compile_lsh env
-      end)
+      end))
 
   let compile_rsh env =
     Func.share_code2 Func.Always env "B_rsh" (("n", I64Type), ("amount", I64Type)) [I64Type]
@@ -3394,7 +3412,7 @@ module MakeCompact (Num : BigNumType) : BigNumType = struct
               apply_tag env
             end
         end
-        (get_n ^^ Num.compile_neg env)
+        (normalize env (get_n ^^ Num.compile_neg env))
     )
 
   let try_comp_unbox2 name fast slow env =
@@ -3533,7 +3551,7 @@ module MakeCompact (Num : BigNumType) : BigNumType = struct
             compile_bitor_const (TaggingScheme.tag_of_typ Type.Int)
           end
       end
-      Num.compile_abs
+      (fun env -> normalize env (Num.compile_abs env))
       env
 
   let compile_load_from_word64 env get_data_buf = function
@@ -3550,15 +3568,17 @@ module MakeCompact (Num : BigNumType) : BigNumType = struct
     let set_eom, get_eom = new_local env "eom" in
     set_eom ^^ get_eom ^^
     compile_test I64Op.Eqz ^^
-    E.if1 I64Type
-      begin
-        Num.compile_load_from_data_buf env get_data_buf signed
-      end
-      begin
-        get_a ^^
-        get_eom ^^ G.i (Unary (Wasm_exts.Values.I64 I64Op.Ctz)) ^^
-        compile_load_from_word64 env get_data_buf signed
-      end
+    normalize_vanilla env begin
+      E.if1 I64Type
+        begin
+          Num.compile_load_from_data_buf env get_data_buf signed
+        end
+        begin
+          get_a ^^
+          get_eom ^^ G.i (Unary (Wasm_exts.Values.I64 I64Op.Ctz)) ^^
+          compile_load_from_word64 env get_data_buf signed
+        end
+    end
 
   let compile_store_to_data_buf_unsigned env =
     let set_x, get_x = new_local env "x" in
@@ -6781,6 +6801,7 @@ module StackRep = struct
     | Vanilla -> [I64Type]
     | UnboxedWord64 _ -> [I64Type]
     | UnboxedWord32 _ -> [I32Type]
+    | UnboxedNat -> [I64Type]
     | UnboxedFloat64 -> [F64Type]
     | UnboxedFloat32 -> [F32Type]
     | UnboxedTuple n -> Lib.List.make n I64Type
@@ -6791,6 +6812,7 @@ module StackRep = struct
     | Vanilla -> "Vanilla"
     | UnboxedWord64 pty -> prim_fun_name pty "UnboxedWord64"
     | UnboxedWord32 pty -> prim_fun_name pty "UnboxedWord32"
+    | UnboxedNat -> "UnboxedNat"
     | UnboxedFloat64 -> "UnboxedFloat64"
     | UnboxedFloat32 -> "UnboxedFloat32"
     | UnboxedTuple n -> Printf.sprintf "UnboxedTuple %d" n
@@ -6823,7 +6845,7 @@ module StackRep = struct
 
   let drop env (sr_in : t) =
     match sr_in with
-    | Vanilla | UnboxedWord64 _ | UnboxedWord32 _ | UnboxedFloat64 | UnboxedFloat32 -> G.i Drop
+    | Vanilla | UnboxedWord64 _ | UnboxedWord32 _ | UnboxedNat | UnboxedFloat64 | UnboxedFloat32 -> G.i Drop
     | UnboxedTuple n -> G.table n (fun _ -> G.i Drop)
     | Const _ | Unreachable -> G.nop
 
@@ -6876,6 +6898,12 @@ module StackRep = struct
     | UnboxedTuple n, Vanilla -> Tuple.from_stack env n
     | Vanilla, UnboxedTuple n -> Tuple.to_stack env n
 
+    (* Unboxed compact Nat *)
+    | UnboxedNat, Vanilla ->
+      BitTagged.tag env Type.Nat
+    | Vanilla, UnboxedNat ->
+      BitTagged.untag __LINE__ env Type.Nat
+
     (* BoxedWord64 types *)
     | UnboxedWord64 Type.(Int64 | Nat64 as pty), Vanilla ->
       BoxedWord64.box env pty
@@ -6920,6 +6948,11 @@ module StackRep = struct
 
     | Const value, Vanilla ->
         materialize_constant env value
+    | Const Const.Lit (Const.BigInt n), UnboxedNat ->
+      if Big_int.sign_big_int n >= 0 && Big_int.is_int_big_int n then
+        compile_unboxed_const (Int64.of_int (Big_int.int_of_big_int n))
+      else
+        E.trap_with env "Nat does not fit in unboxed word"
     | Const Const.Lit (Const.Vanilla n), UnboxedWord64 ty ->
         compile_unboxed_const n ^^
         TaggedSmallWord.untag env ty
@@ -7075,6 +7108,11 @@ module VarEnv = struct
       | None   -> raise (CodegenError (Printf.sprintf "Could not find %s\n" name))
 
 end (* VarEnv *)
+
+let is_nat_type t =
+  match Type.normalize t with
+  | Type.Prim Type.Nat -> true
+  | _ -> false
 
 (* type for wrapping code with context, context is establishment
    of (pattern) binding, argument is the code using the binding,
@@ -11170,12 +11208,18 @@ module AllocHow = struct
     (* Which allocation is required for the things defined here? *)
     let how1 = match dec.it with
       (* Mutable variables are, well, mutable *)
-      | VarD _ ->
-        M.map (fun t -> LocalMut (stackrep_of_type t)) d
+      | VarD (_, _, e) ->
+        if e.note.Note.raw_local then
+          M.map (fun _ -> LocalMut SR.UnboxedNat) d
+        else
+          M.map (fun t -> LocalMut (stackrep_of_type t)) d
 
       (* Constant expressions (trusting static_vals.ml) *)
       | LetD (_, e) when e.note.Note.const ->
         M.map (fun _ -> (Const : how)) d
+
+      | LetD (_, e) when is_nat_type e.note.Note.typ && e.note.Note.compact_nat ->
+        M.map (fun _ -> LocalImmut SR.UnboxedNat) d
 
       (* Everything else needs at least a local *)
       | _ ->
@@ -11715,11 +11759,6 @@ let compile_Int32_sub env =
   E.then_trap_with env "arithmetic overflow" ^^
   get_res
 
-let is_nat_type t =
-  match Type.normalize t with
-  | Type.Prim Type.Nat -> true
-  | _ -> false
-
 (* The first returned StackRep is for the arguments (expected), the second for the results (produced) *)
 let compile_binop env t op : SR.t * SR.t * G.t =
   if t = Type.Non then SR.Vanilla, SR.Unreachable, G.i Unreachable else
@@ -12132,6 +12171,10 @@ and compile_array_index env ae e1 e2 =
       idx_code ^^
       compile_unboxed_const (Int64.of_int (Big_int.int_of_big_int n)) ^^
       Arr.idx env
+    | _ when e2.note.Note.compact_nat ->
+      idx_code ^^
+      StackRep.adjust env sr2 SR.UnboxedNat ^^
+      Arr.idx env
     | _ ->
       idx_code ^^
       StackRep.adjust env sr2 SR.Vanilla ^^
@@ -12149,11 +12192,9 @@ and compile_array_index_unsafe env ae e1 e2 =
       compile_unboxed_const (Int64.of_int (Big_int.int_of_big_int n)) ^^
       Arr.unsafe_idx env
     | _ ->
-      (* The bounds check proved the index fits in the compact Nat range, so
-         it is guaranteed to be a tagged scalar. *)
+      (* The bounds check proved the index fits in the compact Nat range. *)
       idx_code ^^
-      StackRep.adjust env sr2 SR.Vanilla ^^
-      BitTagged.untag __LINE__ env Type.Nat ^^
+      StackRep.adjust env sr2 SR.UnboxedNat ^^
       Arr.unsafe_idx env
 
 and compile_array_load env ae elem_typ addr_code =
@@ -12183,25 +12224,19 @@ and compile_compact_nat_add env ae e1 e2 =
     | LitE (NatLit n) -> Some (Numerics.Nat.to_big_int n)
     | _ -> None
   in
-  let shifted_const n =
-    Int64.shift_left (Big_int.int64_of_big_int n) 2
-  in
   let add_const n =
     if Big_int.eq_big_int n Big_int.zero_big_int then G.nop
-    else compile_add_const (shifted_const n)
+    else compile_add_const (Big_int.int64_of_big_int n)
   in
   match const_nat e1, const_nat e2 with
   | Some n, _ ->
-    compile_exp_vanilla env ae e2 ^^ add_const n
+    compile_exp_as env ae SR.UnboxedNat e2 ^^ add_const n
   | None, Some n ->
-    compile_exp_vanilla env ae e1 ^^ add_const n
+    compile_exp_as env ae SR.UnboxedNat e1 ^^ add_const n
   | None, None ->
-    compile_exp_vanilla env ae e1 ^^
-    BitTagged.clear_tag env Type.Nat ^^
-    compile_exp_vanilla env ae e2 ^^
-    BitTagged.clear_tag env Type.Nat ^^
-    G.i (Binary (Wasm_exts.Values.I64 I64Op.Add)) ^^
-    compile_bitor_const (TaggingScheme.tag_of_typ Type.Nat)
+    compile_exp_as env ae SR.UnboxedNat e1 ^^
+    compile_exp_as env ae SR.UnboxedNat e2 ^^
+    G.i (Binary (Wasm_exts.Values.I64 I64Op.Add))
 
 and compile_compact_nat_sub env ae e1 e2 =
   let const_nat e =
@@ -12211,28 +12246,22 @@ and compile_compact_nat_sub env ae e1 e2 =
   in
   match const_nat e2 with
   | Some n when Big_int.eq_big_int n Big_int.zero_big_int ->
-    compile_exp_vanilla env ae e1
+    compile_exp_as env ae SR.UnboxedNat e1
   | Some n ->
     let n64 = Big_int.int64_of_big_int n in
-    assert (BitTagged.can_tag_const Type.Nat n64);
-    let n_tag = BitTagged.tag_const Type.Nat n64 in
-    let shift = Int64.shift_left n64 2 in
     let (set_a, get_a) = new_local env "a" in
-    compile_exp_vanilla env ae e1 ^^ set_a ^^
-    get_a ^^ compile_unboxed_const n_tag ^^ compile_comparison I64Op.LtS ^^
+    compile_exp_as env ae SR.UnboxedNat e1 ^^ set_a ^^
+    get_a ^^ compile_unboxed_const n64 ^^ compile_comparison I64Op.LtU ^^
     E.then_trap_with env "Natural subtraction underflow" ^^
-    get_a ^^ compile_sub_const shift
+    get_a ^^ compile_sub_const n64
   | None ->
     let (set_b, get_b) = new_local env "b" in
     let (set_a, get_a) = new_local env "a" in
-    compile_exp_vanilla env ae e1 ^^ set_a ^^
-    compile_exp_vanilla env ae e2 ^^ set_b ^^
-    get_a ^^ get_b ^^ compile_comparison I64Op.LtS ^^
+    compile_exp_as env ae SR.UnboxedNat e1 ^^ set_a ^^
+    compile_exp_as env ae SR.UnboxedNat e2 ^^ set_b ^^
+    get_a ^^ get_b ^^ compile_comparison I64Op.LtU ^^
     E.then_trap_with env "Natural subtraction underflow" ^^
-    get_a ^^ BitTagged.clear_tag env Type.Nat ^^
-    get_b ^^ BitTagged.clear_tag env Type.Nat ^^
-    G.i (Binary (Wasm_exts.Values.I64 I64Op.Sub)) ^^
-    compile_bitor_const (TaggingScheme.tag_of_typ Type.Nat)
+    get_a ^^ get_b ^^ G.i (Binary (Wasm_exts.Values.I64 I64Op.Sub))
 
 and if_compact_nat env retty yes no =
   compile_bitand_const 3L ^^
@@ -12251,8 +12280,9 @@ and flatten_nat_add e =
   | _ -> ([e], Big_int.zero_big_int)
 
 (* Compile a comparison between a compact Nat [bound] and an arbitrary Nat
-   addition expression [arb]. If a term on the arbitrary side is boxed, it is
-   at least 2^61 and hence larger than the compact bound. *)
+   addition expression [arb]. Compact operands are untagged; arbitrary terms
+   are checked for the compact tag and otherwise are >= 2^61, hence larger
+   than [bound]. *)
 and compile_nat_sum_vs_compact env ae ~arb_left arb bound op =
   let leaves, const = flatten_nat_add arb in
   let (set_bound, get_bound) = new_local env "bound" in
@@ -12260,13 +12290,14 @@ and compile_nat_sum_vs_compact env ae ~arb_left arb bound op =
     List.map (fun e -> (e, new_local env "term")) leaves
   in
   let eval_bound =
-    compile_exp_vanilla env ae bound ^^
-    BitTagged.untag __LINE__ env Type.Nat ^^
-    set_bound
+    compile_exp_as env ae SR.UnboxedNat bound ^^ set_bound
   in
   let eval_leaves =
     List.map (fun (e, (set_l, _)) ->
-      compile_exp_vanilla env ae e ^^ set_l
+      if e.note.Note.compact_nat then
+        compile_exp_as env ae SR.UnboxedNat e ^^ set_l
+      else
+        compile_exp_vanilla env ae e ^^ set_l
     ) leaf_locals
   in
   let init_code =
@@ -12306,22 +12337,25 @@ and compile_nat_sum_vs_compact env ae ~arb_left arb bound op =
           | _ -> compile_unboxed_const 1L
           end
         | (leaf, (_, get_l)) :: rest ->
+          let compact = leaf.note.Note.compact_nat in
+          let raw_leaf =
+            if compact then get_l
+            else get_l ^^ BitTagged.untag __LINE__ env Type.Nat
+          in
           let sub_and_rest =
-            get_rem ^^ get_l ^^ BitTagged.untag __LINE__ env Type.Nat ^^
+            get_rem ^^ raw_leaf ^^
             G.i (Binary (Wasm_exts.Values.I64 I64Op.Sub)) ^^ set_rem ^^
             check_leaves rest
           in
           let scalar_check =
-            get_l ^^ BitTagged.untag __LINE__ env Type.Nat ^^
-            get_rem ^^ compile_comparison I64Op.LeS ^^
+            raw_leaf ^^ get_rem ^^ compile_comparison I64Op.LeS ^^
             E.if1 I64Type sub_and_rest (compile_unboxed_const 0L)
           in
-          if leaf.note.Note.compact_nat then scalar_check
+          if compact then scalar_check
           else
             get_l ^^ if_compact_nat env [I64Type]
               scalar_check (compile_unboxed_const 0L)
       in
-      (* All leaves fit? *)
       let leaves_code = check_leaves leaf_locals in
       get_bound ^^ compile_unboxed_const offset64 ^^
       compile_comparison I64Op.LtS ^^
@@ -12429,12 +12463,35 @@ and compile_prim_invocation env ae ?(note = Note.def) p es at =
   | BinPrim (t, op), [e1;e2] when note.Note.compact_nat ->
     begin match Type.normalize t, op with
     | Type.Prim Type.Nat, Operator.AddOp ->
-      SR.Vanilla,
+      SR.UnboxedNat,
       compile_compact_nat_add env ae e1 e2
     | Type.Prim Type.Nat, Operator.SubOp
       when e1.note.Note.compact_nat && e2.note.Note.compact_nat ->
-      SR.Vanilla,
+      SR.UnboxedNat,
       compile_compact_nat_sub env ae e1 e2
+    | Type.Prim Type.Nat, Operator.DivOp when e1.note.Note.compact_nat ->
+      begin match e2.it with
+      | LitE (NatLit n)
+        when Big_int.gt_big_int (Numerics.Nat.to_big_int n) Big_int.zero_big_int
+          && Big_int.is_int_big_int (Numerics.Nat.to_big_int n) ->
+        let n64 = Int64.of_int (Big_int.int_of_big_int (Numerics.Nat.to_big_int n)) in
+        SR.UnboxedNat,
+        compile_exp_as env ae SR.UnboxedNat e1 ^^
+        compile_unboxed_const n64 ^^
+        G.i (Binary (Wasm_exts.Values.I64 I64Op.DivU))
+      | _ ->
+        let sr_in, sr_out, code = compile_binop env t op in
+        sr_out,
+        compile_exp_as env ae sr_in e1 ^^
+        compile_exp_as env ae sr_in e2 ^^
+        code
+      end
+    | Type.Prim Type.Nat, Operator.MulOp
+      when e1.note.Note.compact_nat && e2.note.Note.compact_nat ->
+      SR.UnboxedNat,
+      compile_exp_as env ae SR.UnboxedNat e1 ^^
+      compile_exp_as env ae SR.UnboxedNat e2 ^^
+      G.i (Binary (Wasm_exts.Values.I64 I64Op.Mul))
     | _ ->
       let sr_in, sr_out, code = compile_binop env t op in
       sr_out,
@@ -12459,13 +12516,13 @@ and compile_prim_invocation env ae ?(note = Note.def) p es at =
       let i64op = Operator.(match op with
         | EqOp -> I64Op.Eq
         | NeqOp -> I64Op.Ne
-        | LtOp -> I64Op.LtS
-        | LeOp -> I64Op.LeS
-        | GtOp -> I64Op.GtS
-        | GeOp -> I64Op.GeS) in
+        | LtOp -> I64Op.LtU
+        | LeOp -> I64Op.LeU
+        | GtOp -> I64Op.GtU
+        | GeOp -> I64Op.GeU) in
       SR.bool,
-      compile_exp_vanilla env ae e1 ^^
-      compile_exp_vanilla env ae e2 ^^
+      compile_exp_as env ae SR.UnboxedNat e1 ^^
+      compile_exp_as env ae SR.UnboxedNat e2 ^^
       compile_comparison i64op
     else if c2 && not c1 then
       SR.bool,
@@ -13017,10 +13074,15 @@ and compile_prim_invocation env ae ?(note = Note.def) p es at =
   (* Other prims, unary *)
 
   | OtherPrim "array_len", [e] ->
-    SR.Vanilla,
-    compile_exp_vanilla env ae e ^^
-    Arr.len env ^^
-    BitTagged.tag env Type.Nat
+    if note.Note.compact_nat then
+      SR.UnboxedNat,
+      compile_exp_vanilla env ae e ^^
+      Arr.len env
+    else
+      SR.Vanilla,
+      compile_exp_vanilla env ae e ^^
+      Arr.len env ^^
+      BitTagged.tag env Type.Nat
 
   | OtherPrim "text_len", [e] ->
     SR.Vanilla, compile_exp_vanilla env ae e ^^ Text.len_nat env
@@ -13044,7 +13106,10 @@ and compile_prim_invocation env ae ?(note = Note.def) p es at =
     TaggedSmallWord.msb_adjust Type.Int8
 
   | OtherPrim "blob_size", [e] ->
-    SR.Vanilla, compile_exp_vanilla env ae e ^^ Blob.len_nat env
+    if note.Note.compact_nat then
+      SR.UnboxedNat, compile_exp_vanilla env ae e ^^ Blob.len env
+    else
+      SR.Vanilla, compile_exp_vanilla env ae e ^^ Blob.len_nat env
   | OtherPrim "blob_vals_iter", [e] ->
     SR.Vanilla, compile_exp_vanilla env ae e ^^ Blob.iter env
   | OtherPrim "blob_iter_done", [e] ->
@@ -13073,23 +13138,22 @@ and compile_prim_invocation env ae ?(note = Note.def) p es at =
     let (set_blob, get_blob) = new_local env "blob" in
     let (set_idx, get_idx) = new_local env "idx" in
     let sr1, idx_code = compile_exp env ae e1 in
-    let idx_code, set_idx =
+    let idx_code =
       match sr1 with
       | SR.Const (Const.Lit (Const.BigInt n))
         when Big_int.sign_big_int n >= 0 && Big_int.is_int_big_int n ->
-        ( idx_code ^^
-          compile_unboxed_const (Int64.of_int (Big_int.int_of_big_int n)),
-          set_idx )
+        idx_code ^^
+        compile_unboxed_const (Int64.of_int (Big_int.int_of_big_int n))
       | _ ->
-        ( idx_code ^^
+        idx_code ^^
+        if e1.note.Note.compact_nat then
+          StackRep.adjust env sr1 SR.UnboxedNat
+        else if checked then
           StackRep.adjust env sr1 SR.Vanilla ^^
-          (if checked then
-             BigNum.to_word64_with env (Blob.lit env Tagged.T "Blob index out of bounds")
-           else
-             (* The bounds proof guarantees the offset fits in the compact Nat
-                range, hence is a tagged scalar. *)
-             BitTagged.untag __LINE__ env Type.Nat),
-          set_idx )
+          BigNum.to_word64_with env (Blob.lit env Tagged.T "Blob index out of bounds")
+        else
+          StackRep.adjust env sr1 SR.Vanilla ^^
+          BitTagged.untag __LINE__ env Type.Nat
     in
     compile_exp_vanilla env ae e0 ^^ set_blob ^^
     idx_code ^^
