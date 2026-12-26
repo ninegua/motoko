@@ -43,3 +43,10 @@ func check16(b : Blob) : Bool {
 };
 
 assert check16(data);
+
+func loadOPlusK(b : Blob, o : Nat, k : Nat) : Nat64 {
+  assert (o + k + 8 <= b.size());
+  Prim.blobLoadNat64(b, o + k)
+};
+
+assert loadOPlusK(data, 0, 0) == 0x0807060504030201;
