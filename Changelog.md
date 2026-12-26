@@ -4,6 +4,9 @@
 
 * motoko (`moc`)
 
+  * perf: bounds-check-eliminated array accesses constant-fold constant Nat indices
+    and load `Nat8` array elements as raw bytes.
+
   * perf: array accesses with an index proven to be in bounds no longer perform
     a bounds check.
 
