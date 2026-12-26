@@ -3833,7 +3833,7 @@ module Blob = struct
     Func.share_code1 Func.Never env "blob_len" ("text", I64Type) [I64Type] (fun env get ->
       get ^^
       len env ^^
-      BigNum.from_word64 env
+      BitTagged.tag env Type.Nat
     )
 
   let alloc env sort len =
@@ -11964,7 +11964,33 @@ and compile_array_load env ae elem_typ addr_code =
     | _ ->
       SR.Vanilla, addr_code ^^ load_ptr
 
-and compile_prim_invocation (env : E.t) ae p es at =
+and compile_compact_nat_add env ae e1 e2 =
+  let const_nat e =
+    match e.it with
+    | LitE (NatLit n) -> Some (Numerics.Nat.to_big_int n)
+    | _ -> None
+  in
+  let shifted_const n =
+    Int64.shift_left (Big_int.int64_of_big_int n) 2
+  in
+  let add_const n =
+    if Big_int.eq_big_int n Big_int.zero_big_int then G.nop
+    else compile_add_const (shifted_const n)
+  in
+  match const_nat e1, const_nat e2 with
+  | Some n, _ ->
+    compile_exp_vanilla env ae e2 ^^ add_const n
+  | None, Some n ->
+    compile_exp_vanilla env ae e1 ^^ add_const n
+  | None, None ->
+    compile_exp_vanilla env ae e1 ^^
+    BitTagged.clear_tag env Type.Nat ^^
+    compile_exp_vanilla env ae e2 ^^
+    BitTagged.clear_tag env Type.Nat ^^
+    G.i (Binary (Wasm_exts.Values.I64 I64Op.Add)) ^^
+    compile_bitor_const (TaggingScheme.tag_of_typ Type.Nat)
+
+and compile_prim_invocation env ae ?(note = Note.def) p es at =
   (* for more concise code when all arguments and result use the same sr *)
   let const_sr sr inst = sr, G.concat_map (compile_exp_as env ae sr) es ^^ inst in
 
@@ -12055,6 +12081,18 @@ and compile_prim_invocation (env : E.t) ae p es at =
     sr_out,
     compile_exp_as env ae sr_in e1 ^^
     code
+  | BinPrim (t, op), [e1;e2] when note.Note.compact_nat ->
+    begin match Type.normalize t, op with
+    | Type.Prim Type.Nat, Operator.AddOp ->
+      SR.Vanilla,
+      compile_compact_nat_add env ae e1 e2
+    | _ ->
+      let sr_in, sr_out, code = compile_binop env t op in
+      sr_out,
+      compile_exp_as env ae sr_in e1 ^^
+      compile_exp_as env ae sr_in e2 ^^
+      code
+    end
   | BinPrim (t, op), [e1;e2] ->
     let sr_in, sr_out, code = compile_binop env t op in
     sr_out,
@@ -12066,6 +12104,22 @@ and compile_prim_invocation (env : E.t) ae p es at =
     SR.bool,
     compile_exp_as_test env ae e1 ^^
     compile_test I64Op.Eqz
+  | RelPrim (t, op), [e1;e2]
+    when (match Type.normalize t with
+          | Type.Prim Type.Nat ->
+            e1.note.Note.compact_nat && e2.note.Note.compact_nat
+          | _ -> false) ->
+    let i64op = Operator.(match op with
+      | EqOp -> I64Op.Eq
+      | NeqOp -> I64Op.Ne
+      | LtOp -> I64Op.LtS
+      | LeOp -> I64Op.LeS
+      | GtOp -> I64Op.GtS
+      | GeOp -> I64Op.GeS) in
+    SR.bool,
+    compile_exp_vanilla env ae e1 ^^
+    compile_exp_vanilla env ae e2 ^^
+    compile_comparison i64op
   | RelPrim (t, op), [e1;e2] ->
     let sr, code = compile_relop env t op in
     SR.bool,
@@ -12603,7 +12657,7 @@ and compile_prim_invocation (env : E.t) ae p es at =
     SR.Vanilla,
     compile_exp_vanilla env ae e ^^
     Arr.len env ^^
-    BigNum.from_word64 env
+    BitTagged.tag env Type.Nat
 
   | OtherPrim "text_len", [e] ->
     SR.Vanilla, compile_exp_vanilla env ae e ^^ Text.len_nat env
@@ -13627,7 +13681,7 @@ and compile_exp_with_hint (env : E.t) ae sr_hint exp =
     G.i Unreachable
 
   | PrimE (p, es) ->
-    compile_prim_invocation (env : E.t) ae p es exp.at
+    compile_prim_invocation env ae ~note:exp.note p es exp.at
   | VarE (_, var) ->
     Var.get_val env ae var
   | AssignE (e1,e2) ->
