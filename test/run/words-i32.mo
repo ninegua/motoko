@@ -341,3 +341,39 @@ do {
   assert Prim.shiftLeft(one, v >> 25) == 170141183460469231731687303715884105728;
   assert Prim.shiftRight(170141183460469231731687303715884105728, v >> 25) == 1
 };
+
+// Nat32 and Int32 array elements are stored/loaded in their high `i32` half,
+// and checked addition and subtraction use native `i32` instructions.
+do {
+  let n = 5;
+  let a = Prim.Array_init<Nat32>(n, 0);
+  let b = Prim.Array_init<Int32>(n, 0);
+  var i = 0;
+  while (i < n) {
+    a[i] := Prim.natToNat32(i * 1000 + 0xff00_0000);
+    b[i] := Prim.intToInt32(i - 10);
+    i += 1
+  };
+  var j = 4;
+  while (j > 0) {
+    a[j] := a[j - 1];
+    j -= 1
+  };
+  var k = 0;
+  while (k < 4) {
+    b[k] := b[k + 1];
+    k += 1
+  };
+  assert a[0] == a[1];
+  assert b[4] == b[3];
+  var sumN : Nat = 0;
+  var sumI : Int = 0;
+  for (x in a.values()) { sumN += Prim.nat32ToNat(x) };
+  for (x in b.values()) { sumI += Prim.int32ToInt(x) };
+  assert sumN == 0xff00_0000 * 5 + 6000;
+  assert sumI == -36;
+  assert (0xffff_fffe : Nat32) + 1 == 0xffff_ffff;
+  assert (0xffff_ffff : Nat32) - 0xffff_ffff == 0;
+  assert (2147483647 : Int32) + (-2147483648) == -1;
+  assert (-2147483648 : Int32) - (-1) == -2147483647
+};

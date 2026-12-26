@@ -4,6 +4,9 @@
 
 * motoko (`moc`)
 
+  * perf: `Nat32` and `Int32` array elements are loaded and stored directly as
+    `i32` words, and checked `+`/`-` compile to native `i32` instructions.
+
   * perf: bounds-check-eliminated array accesses constant-fold constant Nat indices
     and load `Nat8` array elements as raw bytes.
 
