@@ -520,7 +520,7 @@ let rec check_exp env (exp:Ir.exp) : unit =
       List.iter (fun e -> typ e <: t0) exps;
       let t1 = T.Array (match mut with Const -> t0 | Var -> T.Mut t0) in
       t1 <: t
-    | (IdxPrim | DerefArrayOffset), [exp1; exp2] ->
+    | (IdxPrim | IdxUnsafePrim | DerefArrayOffset), [exp1; exp2] ->
       let t1 = T.promote (typ exp1) in
       let t2 = try T.as_array_sub t1 with
                | Invalid_argument _ ->
@@ -981,7 +981,8 @@ and check_lexp env (lexp:Ir.lexp) : unit =
         error env exp1.at "field name %s does not exist in type\n  %s"
           n (T.string_of_typ_expand t1)
     end
-  | IdxLE (exp1, exp2) ->
+  | IdxLE (exp1, exp2)
+  | IdxUnsafeLE (exp1, exp2) ->
     check_exp env exp1;
     check_exp env exp2;
     let t1 = T.promote (typ exp1) in

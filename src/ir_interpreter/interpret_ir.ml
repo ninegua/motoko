@@ -369,7 +369,7 @@ and interpret_exp_mut env exp (k : V.value V.cont) =
           | Var -> List.map (fun v -> V.Mut (ref v)) vs
           | Const -> vs
         in k (V.Array (Array.of_list vs'))
-      | (IdxPrim | DerefArrayOffset), [v1; v2] ->
+      | (IdxPrim | IdxUnsafePrim | DerefArrayOffset), [v1; v2] ->
         let a = V.as_array v1 in
         k a.(index exp.at (V.as_int v2) (Array.length a))
       | NextArrayOffset , [v1] ->
@@ -624,7 +624,8 @@ and interpret_lexp env lexp (k : (V.value ref) V.cont) =
       let fs = V.as_obj v1 in
       k (V.as_mut (try find n fs with _ -> assert false))
     )
-  | IdxLE (exp1, exp2) ->
+  | IdxLE (exp1, exp2)
+  | IdxUnsafeLE (exp1, exp2) ->
     interpret_exp env exp1 (fun v1 ->
       interpret_exp env exp2 (fun v2 ->
         let a = V.as_array v1 in

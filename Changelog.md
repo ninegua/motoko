@@ -4,6 +4,9 @@
 
 * motoko (`moc`)
 
+  * perf: array accesses with an index proven to be in bounds no longer perform
+    a bounds check.
+
   * perf: `moc` compiles programs faster and with less memory: about 16% fewer
     instructions and 19% less peak memory for a 205,000-line application. The
     generated code is unchanged (#6605).

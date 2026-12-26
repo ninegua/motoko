@@ -69,6 +69,108 @@ let is_migration_non_null () =
 
 let unit_typ at = { it = S.TupT []; at; note = T.unit }
 
+(* Rewrite [a[x]] uses inside a [for (x in a.keys())] body to use the
+   compact array offset already maintained by the desugared loop.  This is
+   only called when [a] is an immutable variable holding the array being
+   iterated, so the array and the offset are known to stay in sync. *)
+let rewrite_keys_indexing arr_id x arrv indx body =
+  let pat_binds target (p : I.pat) =
+    let rec go (p : I.pat) =
+      match p.it with
+      | I.WildP | I.LitP _ -> false
+      | I.VarP id -> id = target
+      | I.TupP ps -> List.exists go ps
+      | I.ObjP pfs ->
+        List.exists (fun (pf : I.pat_field) ->
+          match pf.it with { I.pat = p; _ } -> go p) pfs
+      | I.OptP p1 | I.TagP (_, p1) -> go p1
+      | I.AltP (p1, p2) | I.AndP (p1, p2) -> go p1 || go p2
+    in
+    go p
+  in
+  let rec exp hx ha (e : I.exp) : I.exp =
+    match e.it with
+    | I.VarE _ | I.LitE _ -> e
+    | I.PrimE (I.IdxPrim, [e1; e2]) when not hx && not ha ->
+      begin match e1.it, e2.it with
+      | I.VarE (_, a), I.VarE (_, i) when a = arr_id && i = x ->
+        { e with it = I.PrimE (I.DerefArrayOffset, [varE arrv; varE indx]) }
+      | _ ->
+        { e with it = I.PrimE (I.IdxPrim, [exp hx ha e1; exp hx ha e2]) }
+      end
+    | I.PrimE (p, es) ->
+      { e with it = I.PrimE (p, List.map (exp hx ha) es) }
+    | I.AssignE (le, e2) ->
+      { e with it = I.AssignE (lexp hx ha le, exp hx ha e2) }
+    | I.BlockE (ds, e1) ->
+      let ds', hx', ha' = decs hx ha ds in
+      { e with it = I.BlockE (ds', exp hx' ha' e1) }
+    | I.IfE (e1, e2, e3) ->
+      { e with it = I.IfE (exp hx ha e1, exp hx ha e2, exp hx ha e3) }
+    | I.SwitchE (e1, cs) ->
+      { e with it = I.SwitchE (exp hx ha e1, List.map (case hx ha) cs) }
+    | I.LoopE e1 ->
+      { e with it = I.LoopE (exp hx ha e1) }
+    | I.LabelE (id, t, e1) ->
+      { e with it = I.LabelE (id, t, exp hx ha e1) }
+    | I.DeclareE (id, t, e1) ->
+      let hx' = hx || id = x in
+      let ha' = ha || id = arr_id in
+      { e with it = I.DeclareE (id, t, exp hx' ha' e1) }
+    | I.DefineE (id, m, e1) ->
+      { e with it = I.DefineE (id, m, exp hx ha e1) }
+    | I.FuncE _ | I.ActorE _ | I.AsyncE _ ->
+      (* Do not rewrite under closures or deferred computations; the loop
+         variable's capture semantics there are subtler. *)
+      e
+    | I.NewObjE _ -> e
+    | I.SelfCallE (ts, e1, e2, e3, e4) ->
+      { e with it = I.SelfCallE (ts, exp hx ha e1, exp hx ha e2,
+                                  exp hx ha e3, exp hx ha e4) }
+    | I.TryE (e1, cs, cleanup) ->
+      { e with it = I.TryE (exp hx ha e1, List.map (case hx ha) cs, cleanup) }
+  and lexp hx ha (le : I.lexp) : I.lexp =
+    match le.it with
+    | I.VarLE _ -> le
+    | I.DotLE (e1, n) ->
+      { le with it = I.DotLE (exp hx ha e1, n) }
+    | I.IdxLE (e1, e2) when not hx && not ha ->
+      begin match e1.it, e2.it with
+      | I.VarE (_, a), I.VarE (_, i) when a = arr_id && i = x ->
+        { le with it = I.IdxUnsafeLE (varE arrv, varE indx) }
+      | _ ->
+        { le with it = I.IdxLE (exp hx ha e1, exp hx ha e2) }
+      end
+    | I.IdxLE (e1, e2) ->
+      { le with it = I.IdxLE (exp hx ha e1, exp hx ha e2) }
+    | I.IdxUnsafeLE (e1, e2) ->
+      { le with it = I.IdxUnsafeLE (exp hx ha e1, exp hx ha e2) }
+  and case hx ha (c : I.case) =
+    match c.it with
+    | { I.pat = p; I.exp = e1 } ->
+      let hx' = hx || pat_binds x p in
+      let ha' = ha || pat_binds arr_id p in
+      { c with it = { I.pat = p; I.exp = exp hx' ha' e1 } }
+  and dec hx ha (d : I.dec) =
+    match d.it with
+    | I.LetD (p, e1) ->
+      let hx' = hx || pat_binds x p in
+      let ha' = ha || pat_binds arr_id p in
+      ({ d with it = I.LetD (p, exp hx' ha' e1) }, hx', ha')
+    | I.VarD (id, t, e1) ->
+      let hx' = hx || id = x in
+      let ha' = ha || id = arr_id in
+      ({ d with it = I.VarD (id, t, exp hx' ha' e1) }, hx', ha')
+  and decs hx ha ds =
+    match ds with
+    | [] -> ([], hx, ha)
+    | d :: rest ->
+      let d', hx', ha' = dec hx ha d in
+      let rest', hx'', ha'' = decs hx' ha' rest in
+      (d' :: rest', hx'', ha'')
+  in
+  exp false false body
+
 let desugar_loop_flags at note body flags with_body =
   let { has_break; has_continue } = flags in
   let body = if not has_continue then body else
@@ -451,9 +553,31 @@ and transform_for_to_while p arr_exp proj e1 e2 =
     | _ -> assert false in
   let last = fresh_var "last" T.int in
   let lab = fresh_id "done" () in
+  let arr_exp_ir = exp arr_exp in
+  let e1_ir = exp e1 in
+  let body_ir = exp e2 in
+  let body_ir =
+    match proj.it, arr_exp.it with
+    | "keys", S.VarE arr_id_ref ->
+      begin match arr_id_ref.note with
+      | (S.Const, None) ->
+        let rec simple_pat p =
+          match p.it with
+          | S.VarP x -> Some x.it
+          | S.AnnotP (p, _) | S.ParP p -> simple_pat p
+          | _ -> None
+        in
+        begin match simple_pat p with
+        | Some x -> rewrite_keys_indexing arr_id_ref.it x arrv indx body_ir
+        | None -> body_ir
+        end
+      | _ -> body_ir
+      end
+    | _ -> body_ir
+  in
   blockE
-    [ letD arrv (exp arr_exp)
-    ; expD (exp e1)
+    [ letD arrv arr_exp_ir
+    ; expD e1_ir
     ; letD last (primE I.GetLastArrayOffset [varE arrv]) (* -1 for empty array *)
     ; varD indx (natE Numerics.Nat.zero)]
     (ifE (primE I.EqArrayOffset [varE last; intE (Numerics.Int.of_int (-1))])
@@ -463,7 +587,7 @@ and transform_for_to_while p arr_exp proj e1 e2 =
         loopE (
           (blockE
             [ letP (pat p) indexing_exp
-            ; expD (exp e2)]
+            ; expD body_ir]
            (ifE (primE I.EqArrayOffset [varE indx; varE last])
              (* last, exit loop *)
              (breakE lab (tupE []))

@@ -139,6 +139,7 @@ and lexp' env le : lexp' = match le.it with
   | VarLE i -> VarLE i
   | DotLE (e, sn)  -> DotLE (exp env e, sn)
   | IdxLE (e1, e2) -> IdxLE (exp env e1, exp env e2)
+  | IdxUnsafeLE (e1, e2) -> IdxUnsafeLE (exp env e1, exp env e2)
 
 and args env as_ =
   List.fold_left (fun env a -> bind_arg env a None) env as_

@@ -175,6 +175,8 @@ let transform prog =
       DotLE (t_exp exp1, id)
     | IdxLE (exp1, exp2) ->
       IdxLE (t_exp exp1, t_exp exp2)
+    | IdxUnsafeLE (exp1, exp2) ->
+      IdxUnsafeLE (t_exp exp1, t_exp exp2)
 
   and t_dec dec = { dec with it = t_dec' dec.it }
 

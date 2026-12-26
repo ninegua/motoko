@@ -4495,6 +4495,14 @@ module Arr = struct
       idx env
   )
 
+  (* As above, but without a bounds check: the compiler has proved the index in bounds. *)
+  let idx_bigint_unsafe env =
+    Func.share_code2 Func.Never env "Array.idx_bigint_unsafe" (("array", I64Type), ("idx", I64Type)) [I64Type] (fun env get_array get_idx ->
+      get_array ^^ get_idx ^^
+      BigNum.to_word64 env ^^
+      unsafe_idx env
+  )
+
   let element_type env typ = match Type.promote typ with
      | Type.Array element_type -> element_type
      | _ -> assert false
@@ -11641,6 +11649,15 @@ let rec compile_lexp (env : E.t) ae lexp : G.t * SR.t * G.t =
     compile_array_index env ae e1 e2,
     SR.Vanilla,
     store_ptr
+  | IdxUnsafeLE (e1, e2) when potential_pointer (Arr.element_type env e1.note.Note.typ) ->
+    compile_array_index_unsafe env ae e1 e2 ^^
+    compile_add_const ptr_unskew,
+    SR.Vanilla,
+    Tagged.write_with_barrier env
+  | IdxUnsafeLE (e1, e2) ->
+    compile_array_index_unsafe env ae e1 e2,
+    SR.Vanilla,
+    store_ptr
   | DotLE (e, n) when potential_pointer (Object.field_type env e.note.Note.typ n) ->
     compile_exp_vanilla env ae e ^^
     (* Only real objects have mutable fields, no need to branch on the tag *)
@@ -11662,6 +11679,11 @@ and compile_array_index env ae e1 e2 =
     compile_exp_vanilla env ae e1 ^^ (* offset to array payload *)
     compile_exp_vanilla env ae e2 ^^ (* idx *)
     Arr.idx_bigint env
+
+and compile_array_index_unsafe env ae e1 e2 =
+    compile_exp_vanilla env ae e1 ^^ (* offset to array payload *)
+    compile_exp_vanilla env ae e2 ^^ (* idx *)
+    Arr.idx_bigint_unsafe env
 
 and compile_prim_invocation (env : E.t) ae p es at =
   (* for more concise code when all arguments and result use the same sr *)
@@ -11830,6 +11852,10 @@ and compile_prim_invocation (env : E.t) ae p es at =
   | IdxPrim, [e1; e2] ->
     SR.Vanilla,
     compile_array_index env ae e1 e2 ^^
+    load_ptr
+  | IdxUnsafePrim, [e1; e2] ->
+    SR.Vanilla,
+    compile_array_index_unsafe env ae e1 e2 ^^
     load_ptr
   (* NB: all these operations assume a valid array offset fits in a compact bignum *)
   | NextArrayOffset, [e] ->

@@ -58,6 +58,7 @@ and lexp' rho = function
   | VarLE i  -> VarLE (id rho i)
   | DotLE (e, i) -> DotLE (exp rho e, i)
   | IdxLE (e1, e2) -> IdxLE (exp rho e1, exp rho e2)
+  | IdxUnsafeLE (e1, e2) -> IdxUnsafeLE (exp rho e1, exp rho e2)
 
 and exps rho es  = List.map (exp rho) es
 

@@ -211,6 +211,7 @@ and t_lexp' context lexp' =
   | VarLE i -> VarLE i
   | DotLE (exp1, id) -> DotLE (t_exp context exp1, id)
   | IdxLE (exp1, exp2) -> IdxLE (t_exp context exp1, t_exp context exp2)
+  | IdxUnsafeLE (exp1, exp2) -> IdxUnsafeLE (t_exp context exp1, t_exp context exp2)
 
 and t_dec context dec =
   {dec with it = t_dec' context dec.it}
@@ -308,6 +309,13 @@ and c_assign context k e lexp1 exp2 =
      (fun vs -> match vs with
        | [v11; v12; v2] ->
          e (AssignE ({lexp1 with it = IdxLE (v11, v12)}, v2))
+       | _ -> assert false)
+     [exp11; exp12; exp2]
+ | IdxUnsafeLE (exp11, exp12) ->
+   nary context k
+     (fun vs -> match vs with
+       | [v11; v12; v2] ->
+         e (AssignE ({lexp1 with it = IdxUnsafeLE (v11, v12)}, v2))
        | _ -> assert false)
      [exp11; exp12; exp2]
 

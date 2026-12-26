@@ -358,6 +358,8 @@ and t_lexp' env = function
   | VarLE id -> VarLE id
   | IdxLE (exp1, exp2) ->
     IdxLE (t_exp env exp1, t_exp env exp2)
+  | IdxUnsafeLE (exp1, exp2) ->
+    IdxUnsafeLE (t_exp env exp1, t_exp env exp2)
   | DotLE (exp1, n) ->
     DotLE (t_exp env exp1, n)
 

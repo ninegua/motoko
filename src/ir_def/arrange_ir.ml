@@ -49,6 +49,7 @@ and system { meta; preupgrade; postupgrade; heartbeat; timer; inspect; low_memor
 and lexp le = match le.it with
   | VarLE i             -> "VarLE" $$ [id i]
   | IdxLE (e1, e2)      -> "IdxLE" $$ [exp e1; exp e2]
+  | IdxUnsafeLE (e1, e2)-> "IdxUnsafeLE" $$ [exp e1; exp e2]
   | DotLE (e1, n)       -> "DotLE" $$ [exp e1; Atom n]
 
 and fields fs = List.fold_left (fun flds (f : field) -> (f.it.name $$ [ id f.it.var ]):: flds) [] fs
@@ -72,6 +73,7 @@ and prim = function
   | ActorDotPrim n    -> "ActorDotPrim" $$ [Atom n]
   | ArrayPrim (m, t)  -> "ArrayPrim"  $$ [mut m; typ t]
   | IdxPrim           -> Atom "IdxPrim"
+  | IdxUnsafePrim     -> Atom "IdxUnsafePrim"
   | IdxBlobPrim       -> Atom "IdxBlobPrim"
   | NextArrayOffset   -> Atom "NextArrayOffset"
   | EqArrayOffset     -> Atom "EqArrayOffset"
