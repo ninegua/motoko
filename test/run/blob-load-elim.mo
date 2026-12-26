@@ -68,3 +68,17 @@ func block8(b : Blob) : Nat64 {
 
 let blockData : Blob = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
 assert block8(blockData) == 0xC2C2C2C2C2C2C2C2;
+
+func loopFrom(b : Blob, o : Nat) : Nat64 {
+  assert (o <= b.size());
+  var i = o;
+  var acc : Nat64 = 0;
+  while i + 8 <= b.size() {
+    acc +%= Prim.blobLoadNat64(b, i);
+    i += 8
+  };
+  acc
+};
+
+assert loopFrom(data, 0) == 0x0807060504030201;
+assert loopFrom(data, 8) == 0;

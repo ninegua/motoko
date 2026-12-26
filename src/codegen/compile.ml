@@ -11507,6 +11507,11 @@ let compile_Int32_sub env =
   E.then_trap_with env "arithmetic overflow" ^^
   get_res
 
+let is_nat_type t =
+  match Type.normalize t with
+  | Type.Prim Type.Nat -> true
+  | _ -> false
+
 (* The first returned StackRep is for the arguments (expected), the second for the results (produced) *)
 let compile_binop env t op : SR.t * SR.t * G.t =
   if t = Type.Non then SR.Vanilla, SR.Unreachable, G.i Unreachable else
@@ -11990,6 +11995,138 @@ and compile_compact_nat_add env ae e1 e2 =
     G.i (Binary (Wasm_exts.Values.I64 I64Op.Add)) ^^
     compile_bitor_const (TaggingScheme.tag_of_typ Type.Nat)
 
+and compile_compact_nat_sub env ae e1 e2 =
+  let const_nat e =
+    match e.it with
+    | LitE (NatLit n) -> Some (Numerics.Nat.to_big_int n)
+    | _ -> None
+  in
+  match const_nat e2 with
+  | Some n when Big_int.eq_big_int n Big_int.zero_big_int ->
+    compile_exp_vanilla env ae e1
+  | Some n ->
+    let n64 = Big_int.int64_of_big_int n in
+    assert (BitTagged.can_tag_const Type.Nat n64);
+    let n_tag = BitTagged.tag_const Type.Nat n64 in
+    let shift = Int64.shift_left n64 2 in
+    let (set_a, get_a) = new_local env "a" in
+    compile_exp_vanilla env ae e1 ^^ set_a ^^
+    get_a ^^ compile_unboxed_const n_tag ^^ compile_comparison I64Op.LtS ^^
+    E.then_trap_with env "Natural subtraction underflow" ^^
+    get_a ^^ compile_sub_const shift
+  | None ->
+    let (set_b, get_b) = new_local env "b" in
+    let (set_a, get_a) = new_local env "a" in
+    compile_exp_vanilla env ae e1 ^^ set_a ^^
+    compile_exp_vanilla env ae e2 ^^ set_b ^^
+    get_a ^^ get_b ^^ compile_comparison I64Op.LtS ^^
+    E.then_trap_with env "Natural subtraction underflow" ^^
+    get_a ^^ BitTagged.clear_tag env Type.Nat ^^
+    get_b ^^ BitTagged.clear_tag env Type.Nat ^^
+    G.i (Binary (Wasm_exts.Values.I64 I64Op.Sub)) ^^
+    compile_bitor_const (TaggingScheme.tag_of_typ Type.Nat)
+
+and if_compact_nat env retty yes no =
+  compile_bitand_const 3L ^^
+  compile_eq_const 2L ^^
+  E.if_ env retty yes no
+
+and flatten_nat_add e =
+  match e.it with
+  | LitE (NatLit n) -> ([], Numerics.Nat.to_big_int n)
+  | PrimE (BinPrim (t, Operator.AddOp), [e1; e2]) when is_nat_type t ->
+    let l1, c1 = flatten_nat_add e1 in
+    let l2, c2 = flatten_nat_add e2 in
+    (l1 @ l2, Big_int.add_big_int c1 c2)
+  | PrimE (CastPrim _, [e1]) when is_nat_type e.note.Note.typ ->
+    flatten_nat_add e1
+  | _ -> ([e], Big_int.zero_big_int)
+
+(* Compile a comparison between a compact Nat [bound] and an arbitrary Nat
+   addition expression [arb]. If a term on the arbitrary side is boxed, it is
+   at least 2^61 and hence larger than the compact bound. *)
+and compile_nat_sum_vs_compact env ae ~arb_left arb bound op =
+  let leaves, const = flatten_nat_add arb in
+  let (set_bound, get_bound) = new_local env "bound" in
+  let leaf_locals =
+    List.map (fun e -> (e, new_local env "term")) leaves
+  in
+  let eval_bound =
+    compile_exp_vanilla env ae bound ^^
+    BitTagged.untag __LINE__ env Type.Nat ^^
+    set_bound
+  in
+  let eval_leaves =
+    List.map (fun (e, (set_l, _)) ->
+      compile_exp_vanilla env ae e ^^ set_l
+    ) leaf_locals
+  in
+  let init_code =
+    if arb_left then G.concat eval_leaves ^^ eval_bound
+    else eval_bound ^^ G.concat eval_leaves
+  in
+  let invert =
+    match op with
+    | Operator.GeOp | Operator.GtOp | Operator.NeqOp -> true
+    | _ -> false
+  in
+  let base_op =
+    match op with
+    | Operator.GeOp -> Operator.LtOp
+    | Operator.GtOp -> Operator.LeOp
+    | Operator.NeqOp -> Operator.EqOp
+    | op -> op
+  in
+  let offset =
+    match base_op with
+    | Operator.LtOp -> Big_int.add_big_int const Big_int.unit_big_int
+    | _ -> const
+  in
+  let compact_limit = Big_int.power_int_positive_int 2 61 in
+  let base_code =
+    if Big_int.ge_big_int offset compact_limit then
+      compile_unboxed_const 0L
+    else
+      let offset64 = Big_int.int64_of_big_int offset in
+      let (set_rem, get_rem) = new_local env "rem" in
+      let rec check_leaves = function
+        | [] ->
+          begin match base_op with
+          | Operator.EqOp ->
+            get_rem ^^ compile_unboxed_const 0L ^^
+            compile_comparison I64Op.Eq
+          | _ -> compile_unboxed_const 1L
+          end
+        | (leaf, (_, get_l)) :: rest ->
+          let sub_and_rest =
+            get_rem ^^ get_l ^^ BitTagged.untag __LINE__ env Type.Nat ^^
+            G.i (Binary (Wasm_exts.Values.I64 I64Op.Sub)) ^^ set_rem ^^
+            check_leaves rest
+          in
+          let scalar_check =
+            get_l ^^ BitTagged.untag __LINE__ env Type.Nat ^^
+            get_rem ^^ compile_comparison I64Op.LeS ^^
+            E.if1 I64Type sub_and_rest (compile_unboxed_const 0L)
+          in
+          if leaf.note.Note.compact_nat then scalar_check
+          else
+            get_l ^^ if_compact_nat env [I64Type]
+              scalar_check (compile_unboxed_const 0L)
+      in
+      (* All leaves fit? *)
+      let leaves_code = check_leaves leaf_locals in
+      get_bound ^^ compile_unboxed_const offset64 ^^
+      compile_comparison I64Op.LtS ^^
+      E.if1 I64Type
+        (compile_unboxed_const 0L)
+        (get_bound ^^ compile_unboxed_const offset64 ^^
+         G.i (Binary (Wasm_exts.Values.I64 I64Op.Sub)) ^^ set_rem ^^
+         leaves_code)
+  in
+  init_code ^^
+  if invert then base_code ^^ compile_test I64Op.Eqz else base_code
+
+
 and compile_prim_invocation env ae ?(note = Note.def) p es at =
   (* for more concise code when all arguments and result use the same sr *)
   let const_sr sr inst = sr, G.concat_map (compile_exp_as env ae sr) es ^^ inst in
@@ -12086,6 +12223,10 @@ and compile_prim_invocation env ae ?(note = Note.def) p es at =
     | Type.Prim Type.Nat, Operator.AddOp ->
       SR.Vanilla,
       compile_compact_nat_add env ae e1 e2
+    | Type.Prim Type.Nat, Operator.SubOp
+      when e1.note.Note.compact_nat && e2.note.Note.compact_nat ->
+      SR.Vanilla,
+      compile_compact_nat_sub env ae e1 e2
     | _ ->
       let sr_in, sr_out, code = compile_binop env t op in
       sr_out,
@@ -12104,22 +12245,36 @@ and compile_prim_invocation env ae ?(note = Note.def) p es at =
     SR.bool,
     compile_exp_as_test env ae e1 ^^
     compile_test I64Op.Eqz
-  | RelPrim (t, op), [e1;e2]
-    when (match Type.normalize t with
-          | Type.Prim Type.Nat ->
-            e1.note.Note.compact_nat && e2.note.Note.compact_nat
-          | _ -> false) ->
-    let i64op = Operator.(match op with
-      | EqOp -> I64Op.Eq
-      | NeqOp -> I64Op.Ne
-      | LtOp -> I64Op.LtS
-      | LeOp -> I64Op.LeS
-      | GtOp -> I64Op.GtS
-      | GeOp -> I64Op.GeS) in
-    SR.bool,
-    compile_exp_vanilla env ae e1 ^^
-    compile_exp_vanilla env ae e2 ^^
-    compile_comparison i64op
+  | RelPrim (t, op), [e1;e2] when is_nat_type t ->
+    let c1 = e1.note.Note.compact_nat and c2 = e2.note.Note.compact_nat in
+    if c1 && c2 then
+      let i64op = Operator.(match op with
+        | EqOp -> I64Op.Eq
+        | NeqOp -> I64Op.Ne
+        | LtOp -> I64Op.LtS
+        | LeOp -> I64Op.LeS
+        | GtOp -> I64Op.GtS
+        | GeOp -> I64Op.GeS) in
+      SR.bool,
+      compile_exp_vanilla env ae e1 ^^
+      compile_exp_vanilla env ae e2 ^^
+      compile_comparison i64op
+    else if c2 && not c1 then
+      SR.bool,
+      compile_nat_sum_vs_compact env ae ~arb_left:true e1 e2 op
+    else if c1 && not c2 then
+      let op' = Operator.(match op with
+        | LeOp -> GeOp | LtOp -> GtOp
+        | GeOp -> LeOp | GtOp -> LtOp
+        | EqOp -> EqOp | NeqOp -> NeqOp) in
+      SR.bool,
+      compile_nat_sum_vs_compact env ae ~arb_left:false e2 e1 op'
+    else
+      let sr, code = compile_relop env t op in
+      SR.bool,
+      compile_exp_as env ae sr e1 ^^
+      compile_exp_as env ae sr e2 ^^
+      code
   | RelPrim (t, op), [e1;e2] ->
     let sr, code = compile_relop env t op in
     SR.bool,
