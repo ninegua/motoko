@@ -4,6 +4,9 @@
 
 * motoko (`moc`)
 
+  * perf: `Prim.arrayCopy` calls with statically known array types skip runtime
+    argument classification and use a direct bounds check and `memory.copy`.
+
   * `Nat32` and `Int32` values are kept as plain `i32` values in locals and
     across expressions, and only converted to the tagged 64-bit representation
     where they are stored on the heap or passed around. Shifts, rotations and

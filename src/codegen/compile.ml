@@ -4750,6 +4750,102 @@ module Arr = struct
     )
 
 
+    (* Shared implementation once source/destination and word64 offsets are
+     known. For known non-pointer element types, a plain memory.copy is
+     always sufficient; pointer types need write barriers while GC is active. *)
+  let copy_normalized env ~pointer get_src get_src_start64 get_dst get_dst_start64 get_len64 =
+    let (set_src_len, get_src_len) = new_local env "src_len" in
+    let (set_dst_len, get_dst_len) = new_local env "dst_len" in
+    let check_bounds start arr_len =
+      start ^^ arr_len ^^ compile_comparison I64Op.LeU ^^
+      E.else_trap_with env "Array index out of bounds" ^^
+      get_len64 ^^ arr_len ^^ start ^^
+      G.i (Binary (Wasm_exts.Values.I64 I64Op.Sub)) ^^
+      compile_comparison I64Op.LeU ^^
+      E.else_trap_with env "Array index out of bounds"
+    in
+    let bounds =
+      (get_src ^^ len env ^^ set_src_len) ^^
+      (get_dst ^^ len env ^^ set_dst_len) ^^
+      check_bounds get_src_start64 get_src_len ^^
+      check_bounds get_dst_start64 get_dst_len
+    in
+
+    let base_ptr get_arr start =
+      get_arr ^^ Tagged.load_forwarding_pointer env ^^
+      compile_add_const
+        Int64.(add ptr_unskew (mul header_size element_size)) ^^
+      start ^^ compile_mul_const element_size ^^
+      G.i (Binary (Wasm_exts.Values.I64 I64Op.Add))
+    in
+    if not pointer then
+      bounds ^^
+      base_ptr get_dst get_dst_start64 ^^
+      base_ptr get_src get_src_start64 ^^
+      get_len64 ^^ compile_mul_const element_size ^^
+      Heap.memcpy env
+    else
+      let (set_src_base, get_src_base) = new_local env "src_base" in
+      let (set_dst_base, get_dst_base) = new_local env "dst_base" in
+      let (set_bytes, get_bytes) = new_local env "bytes" in
+      let setup_ptrs =
+        base_ptr get_src get_src_start64 ^^ set_src_base ^^
+        base_ptr get_dst get_dst_start64 ^^ set_dst_base ^^
+        get_len64 ^^ compile_mul_const element_size ^^ set_bytes
+      in
+
+      let fast_copy =
+        get_dst_base ^^ get_src_base ^^ get_bytes ^^ Heap.memcpy env
+      in
+      let emit_loop ~backward =
+        let (set_src_cur, get_src_cur) = new_local env "src_cur" in
+        let (set_dst_cur, get_dst_cur) = new_local env "dst_cur" in
+        let init =
+          if backward then
+            get_src_base ^^
+            get_len64 ^^ compile_sub_const 1L ^^ compile_mul_const element_size ^^
+            G.i (Binary (Wasm_exts.Values.I64 I64Op.Add)) ^^ set_src_cur ^^
+            get_dst_base ^^
+            get_len64 ^^ compile_sub_const 1L ^^ compile_mul_const element_size ^^
+            G.i (Binary (Wasm_exts.Values.I64 I64Op.Add)) ^^ set_dst_cur
+          else
+            get_src_base ^^ set_src_cur ^^
+            get_dst_base ^^ set_dst_cur
+        in
+        let step =
+          if backward then compile_sub_const element_size
+          else compile_add_const element_size
+        in
+        let loop =
+          get_len64 ^^ from_0_to_n env (fun _get_i ->
+            get_dst_cur ^^
+            get_src_cur ^^ load_unskewed_ptr ^^
+            Tagged.write_with_barrier env ^^
+            get_src_cur ^^ step ^^ set_src_cur ^^
+            get_dst_cur ^^ step ^^ set_dst_cur)
+        in
+        init ^^ loop
+      in
+      let backwards_cond =
+        let bool_and a b =
+          a ^^ b ^^ G.i (Binary (Wasm_exts.Values.I64 I64Op.And))
+        in
+        bool_and
+          (get_dst_base ^^ get_src_base ^^
+           compile_comparison I64Op.GtU)
+          (get_dst_base ^^
+           get_src_base ^^ get_bytes ^^
+           G.i (Binary (Wasm_exts.Values.I64 I64Op.Add)) ^^
+           compile_comparison I64Op.LtU)
+      in
+      let slow_copy =
+        backwards_cond ^^
+        E.if0 (emit_loop ~backward:true) (emit_loop ~backward:false)
+      in
+      bounds ^^ setup_ptrs ^^
+      G.i (GlobalGet (nr (E.get_global env "__running_gc"))) ^^
+      E.if' env slow_copy fast_copy
+
   (* Primitive array range copy. The five arguments are inspected at runtime
      so that both (src, srcStart, dst, dstStart, len) and
      (dst, dstStart, src, srcStart, len) conventions, as well as immutable or
@@ -4857,88 +4953,9 @@ module Arr = struct
       to_word64 get_dst_start ^^ set_dst_start64 ^^
       to_word64 get_len ^^ set_len64
     in
-
-    let (set_src_len, get_src_len) = new_local env "src_len" in
-    let (set_dst_len, get_dst_len) = new_local env "dst_len" in
-    let check_bounds start arr_len =
-      start ^^ arr_len ^^ compile_comparison I64Op.LeU ^^
-      E.else_trap_with env "Array index out of bounds" ^^
-      get_len64 ^^ arr_len ^^ start ^^
-      G.i (Binary (Wasm_exts.Values.I64 I64Op.Sub)) ^^
-      compile_comparison I64Op.LeU ^^
-      E.else_trap_with env "Array index out of bounds"
-    in
-    let bounds =
-      (get_src ^^ len env ^^ set_src_len) ^^
-      (get_dst ^^ len env ^^ set_dst_len) ^^
-      check_bounds get_src_start64 get_src_len ^^
-      check_bounds get_dst_start64 get_dst_len
-    in
-
-    let base_ptr get_arr start =
-      get_arr ^^ Tagged.load_forwarding_pointer env ^^
-      compile_add_const
-        Int64.(add ptr_unskew (mul header_size element_size)) ^^
-      start ^^ compile_mul_const element_size ^^
-      G.i (Binary (Wasm_exts.Values.I64 I64Op.Add))
-    in
-    let (set_src_base, get_src_base) = new_local env "src_base" in
-    let (set_dst_base, get_dst_base) = new_local env "dst_base" in
-    let (set_bytes, get_bytes) = new_local env "bytes" in
-    let setup_ptrs =
-      base_ptr get_src get_src_start64 ^^ set_src_base ^^
-      base_ptr get_dst get_dst_start64 ^^ set_dst_base ^^
-      get_len64 ^^ compile_mul_const element_size ^^ set_bytes
-    in
-
-    let fast_copy =
-      get_dst_base ^^ get_src_base ^^ get_bytes ^^ Heap.memcpy env
-    in
-    let emit_loop ~backward =
-      let (set_src_cur, get_src_cur) = new_local env "src_cur" in
-      let (set_dst_cur, get_dst_cur) = new_local env "dst_cur" in
-      let init =
-        if backward then
-          get_src_base ^^
-          get_len64 ^^ compile_sub_const 1L ^^ compile_mul_const element_size ^^
-          G.i (Binary (Wasm_exts.Values.I64 I64Op.Add)) ^^ set_src_cur ^^
-          get_dst_base ^^
-          get_len64 ^^ compile_sub_const 1L ^^ compile_mul_const element_size ^^
-          G.i (Binary (Wasm_exts.Values.I64 I64Op.Add)) ^^ set_dst_cur
-        else
-          get_src_base ^^ set_src_cur ^^
-          get_dst_base ^^ set_dst_cur
-      in
-      let step =
-        if backward then compile_sub_const element_size
-        else compile_add_const element_size
-      in
-      let loop =
-        get_len64 ^^ from_0_to_n env (fun _get_i ->
-          get_dst_cur ^^
-          get_src_cur ^^ load_unskewed_ptr ^^
-          Tagged.write_with_barrier env ^^
-          get_src_cur ^^ step ^^ set_src_cur ^^
-          get_dst_cur ^^ step ^^ set_dst_cur)
-      in
-      init ^^ loop
-    in
-    let backwards_cond =
-      bool_and
-        (get_dst_base ^^ get_src_base ^^
-         compile_comparison I64Op.GtU)
-        (get_dst_base ^^
-         get_src_base ^^ get_bytes ^^
-         G.i (Binary (Wasm_exts.Values.I64 I64Op.Add)) ^^
-         compile_comparison I64Op.LtU)
-    in
-    let slow_copy =
-      backwards_cond ^^
-      E.if0 (emit_loop ~backward:true) (emit_loop ~backward:false)
-    in
-    normalize ^^ convert ^^ bounds ^^ setup_ptrs ^^
-    G.i (GlobalGet (nr (E.get_global env "__running_gc"))) ^^
-    E.if' env slow_copy fast_copy
+    normalize ^^ convert ^^
+    copy_normalized env ~pointer:true
+      get_src get_src_start64 get_dst get_dst_start64 get_len64
 
 end (* Array *)
 
@@ -13371,17 +13388,114 @@ and compile_prim_invocation (env : E.t) ae p es at =
   (* Other prims, binary *)
   | OtherPrim "arrayCopy", [e0; e1; e2; e3; e4] ->
     SR.unit,
-    let bind e =
-      let (set_x, get_x) = new_local env "arrayCopy_arg" in
-      (compile_exp_vanilla env ae e ^^ set_x, get_x)
+    let es_array = [|e0; e1; e2; e3; e4|] in
+    let array_elem_typ e =
+      match Type.normalize e.note.Note.typ with
+      | Type.Array elem -> Some elem
+      | _ -> None
     in
-    let (c0, g0) = bind e0 in
-    let (c1, g1) = bind e1 in
-    let (c2, g2) = bind e2 in
-    let (c3, g3) = bind e3 in
-    let (c4, g4) = bind e4 in
-    c0 ^^ c1 ^^ c2 ^^ c3 ^^ c4 ^^
-    Arr.copy_range env [g0; g1; g2; g3; g4]
+    let arr_indices =
+      List.filter_map (fun i ->
+        match array_elem_typ es_array.(i) with
+        | Some elem -> Some (i, elem)
+        | None -> None
+      ) [0;1;2;3;4]
+    in
+    let static_spec =
+      match arr_indices with
+      | [(i1, elem1); (i2, elem2)]
+        when (i1 = 0 && i2 = 1) || (i1 = 0 && i2 = 2) ->
+        let mut1 = Type.is_mut elem1 in
+        let mut2 = Type.is_mut elem2 in
+        let elem1 = Type.as_immut elem1 in
+        let elem2 = Type.as_immut elem2 in
+        if not (mut1 || mut2) then None
+        else if not (Type.eq (Type.normalize elem1) (Type.normalize elem2)) then None
+        else
+          let s1_i, s2_i, len_i =
+            if i1 = 0 && i2 = 1 then (2, 3, 4) else (1, 3, 4)
+          in
+          let swap = mut1 && not mut2 in
+          let src_i, src_start_i =
+            if swap then (i2, s2_i) else (i1, s1_i)
+          in
+          let dst_i, dst_start_i =
+            if swap then (i1, s1_i) else (i2, s2_i)
+          in
+          Some (src_i, dst_i, src_start_i, dst_start_i, len_i, elem1)
+      | _ -> None
+    in
+    begin match static_spec with
+    | Some (src_i, dst_i, src_start_i, dst_start_i, len_i, elem_typ) ->
+      (* Static types identify the arrays and their element type. Evaluate all
+         arguments once, left-to-right, then use direct bounds checks and a
+         memory.copy (or barrier loop for pointer elements). *)
+      let bindings =
+        Array.to_list (Array.mapi (fun i e ->
+          if i = src_i || i = dst_i then begin
+            let (set_x, get_x) = new_local env "arrayCopy_arg" in
+            let sr, code = compile_exp env ae e in
+            (code ^^ StackRep.adjust env sr SR.Vanilla ^^ set_x,
+             `Value get_x)
+          end else begin
+            let sr, code = compile_exp env ae e in
+            match sr with
+            | SR.Const (Const.Lit (Const.BigInt n))
+              when Big_int.sign_big_int n >= 0 &&
+                   Big_int.is_int_big_int n ->
+              (code,
+               `Const (Int64.of_int (Big_int.int_of_big_int n)))
+            | _ ->
+              let (set_x, get_x) = new_local env "arrayCopy_arg" in
+              (code ^^ StackRep.adjust env sr SR.Vanilla ^^ set_x,
+               `Value get_x)
+          end
+        ) es_array)
+      in
+      let setup =
+        G.concat_map (fun (code, _) -> code) bindings
+      in
+      let get_value i =
+        match List.nth bindings i with
+        | (_, `Value get) -> get
+        | (_, `Const raw) -> compile_unboxed_const raw
+        | _ -> assert false
+      in
+      let get_index64 i =
+        match List.nth bindings i with
+        | (_, `Const raw) -> compile_unboxed_const raw
+        | (_, `Value get) ->
+          get ^^ BigNum.to_word64_with env
+            (Blob.lit env Tagged.T "Array index out of bounds")
+        | _ -> assert false
+      in
+      let (set_src_start64, get_src_start64) = new_local env "src_start64" in
+      let (set_dst_start64, get_dst_start64) = new_local env "dst_start64" in
+      let (set_len64, get_len64) = new_local env "len64" in
+      let convert =
+        get_index64 src_start_i ^^ set_src_start64 ^^
+        get_index64 dst_start_i ^^ set_dst_start64 ^^
+        get_index64 len_i ^^ set_len64
+      in
+      setup ^^ convert ^^
+      Arr.copy_normalized env ~pointer:(potential_pointer elem_typ)
+        (get_value src_i) get_src_start64
+        (get_value dst_i) get_dst_start64
+        get_len64
+    | None ->
+      let bind e =
+        let (set_x, get_x) = new_local env "arrayCopy_arg" in
+        let sr, code = compile_exp env ae e in
+        (code ^^ StackRep.adjust env sr SR.Vanilla ^^ set_x, get_x)
+      in
+      let (c0, g0) = bind e0 in
+      let (c1, g1) = bind e1 in
+      let (c2, g2) = bind e2 in
+      let (c3, g3) = bind e3 in
+      let (c4, g4) = bind e4 in
+      c0 ^^ c1 ^^ c2 ^^ c3 ^^ c4 ^^
+      Arr.copy_range env [g0; g1; g2; g3; g4]
+    end
   | OtherPrim "Array.init", [_;_] ->
     const_sr SR.Vanilla (Arr.init env)
   | OtherPrim "Array.tabulate", [_;_] ->
@@ -14238,8 +14352,12 @@ and compile_const_exp env pre_ae exp : Const.v * (E.t -> VarEnv.t -> unit) =
       match sort, control, typ_binds, e.it with
       (* Special cases for prim-wrapping functions *)
 
-      | Type.Local, Type.Returns, [], PrimE (prim, prim_args) when
+      | Type.Local, Type.Returns, tbs, PrimE (prim, prim_args) when
           inlineable_prim prim &&
+          (match tbs, prim with
+           | [], _ -> true
+           | _, OtherPrim "arrayCopy" -> true
+           | _ -> false) &&
           List.length args = List.length prim_args &&
           List.for_all2 (fun p a -> a.it = VarE (Const, p.it)) args prim_args ->
         Const.PrimWrapper prim
