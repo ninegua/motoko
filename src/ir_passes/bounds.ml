@@ -10,9 +10,10 @@ open Type
 
    The pass is a forward abstract interpretation over the IR.  It tracks
    simple interval bounds for Nat/Int variables and, most importantly, upper
-   bounds expressed relative to the length of an array.  Array lengths are
-   immutable, so knowing `i < a.size()` or `i <= len(a) - 1` is enough to
-   replace `a[i]` by an unchecked index.
+   bounds expressed relative to the length of an array or blob.  These lengths
+   are immutable, so knowing `i < a.size()` or `i <= len(a) - 1` is enough to
+   replace `a[i]` by an unchecked index, and similar facts justify unchecked
+   blobLoadNat operations.
 
    Control flow is handled path-sensitively: conditions refine the state in
    the true/false branches, calls invalidate facts about mutable variables,
@@ -111,6 +112,14 @@ let is_array_typ typ =
   | T.Array _ -> true
   | _ -> false
 
+let is_blob_typ typ =
+  match Type.normalize typ with
+  | T.Prim T.Blob -> true
+  | _ -> false
+
+let is_len_typ typ =
+  is_array_typ typ || is_blob_typ typ
+
 let is_nat_or_int typ =
   match Type.normalize typ with
   | T.Prim (T.Nat | T.Int) -> true
@@ -120,6 +129,10 @@ let rec arr_ref_of_exp state e =
   match e.it with
   | PrimE (ArrayPrim _, es) ->
     { key = None; len = Some (Big_int.big_int_of_int (List.length es)) }
+  | LitE (BlobLit s) ->
+    { key = None; len = Some (Big_int.big_int_of_int (String.length s)) }
+  | PrimE (OtherPrim ("arrayToBlob" | "arrayMutToBlob"), [arr]) ->
+    arr_ref_of_exp state arr
   | VarE (_, id) ->
     begin match SM.find_opt id state.arrs with
     | Some r -> r
@@ -149,7 +162,7 @@ let rec eval_interval state e =
     eval_interval state e1
   | PrimE (UnPrim (_, Op.PosOp), [e1]) ->
     eval_interval state e1
-  | PrimE (OtherPrim "array_len", [arr]) ->
+  | PrimE (OtherPrim ("array_len" | "blob_size"), [arr]) ->
     let r = arr_ref_of_exp state arr in
     { lo = KConst zero; hi = len_bound state r }
   | PrimE (GetLastArrayOffset, [arr]) ->
@@ -536,7 +549,7 @@ let bind_pat state p rhs_opt =
   | VarP id ->
     let typ = p.note in
     let new_val, new_arr =
-      if is_array_typ typ then
+      if is_len_typ typ then
         None, Some (make_arr_binding id rhs_opt state)
       else if is_nat_or_int typ then
         let iv =
@@ -555,7 +568,7 @@ let bind_pat state p rhs_opt =
     let saved, st =
       List.fold_left (fun (saved, st) (id, typ) ->
         let new_val, new_arr =
-          if is_array_typ typ then
+          if is_len_typ typ then
             None, Some { key = Some id; len = None }
           else
             Some (default_interval typ), None
@@ -570,6 +583,26 @@ let can_elim state e1 e2 =
   let arr = arr_ref_of_exp state e1 in
   let iv = eval_interval state e2 in
   bound_lt_len state iv.hi arr
+
+let blob_load_width = function
+  | "blobLoadNat8" -> Some 1
+  | "blobLoadNat16" -> Some 2
+  | "blobLoadNat32" -> Some 4
+  | "blobLoadNat64" -> Some 8
+  | _ -> None
+
+let blob_load_unsafe_name = function
+  | "blobLoadNat8" -> "blobLoadNat8Unsafe"
+  | "blobLoadNat16" -> "blobLoadNat16Unsafe"
+  | "blobLoadNat32" -> "blobLoadNat32Unsafe"
+  | "blobLoadNat64" -> "blobLoadNat64Unsafe"
+  | p -> p
+
+let can_elim_blob state blob offset width =
+  let r = arr_ref_of_exp state blob in
+  let iv = eval_interval state offset in
+  let hi = add_const iv.hi (Big_int.big_int_of_int (width - 1)) in
+  bound_lt_len state hi r
 
 let rec collect_mut_exp add e =
   match e.it with
@@ -720,6 +753,24 @@ let rec walk_exp env st e =
           let s2 = constrain s1 e1' true in
           ({ e with it = PrimE (AssertPrim, [e1']) }, Some s2)
         end
+      | OtherPrim p, [e1; e2] when blob_load_width p <> None ->
+        let width = Option.get (blob_load_width p) in
+        let e1', st1 = walk_exp env (Some s) e1 in
+        begin match st1 with
+        | None -> ({ e with it = PrimE (OtherPrim p, [e1'; e2]) }, None)
+        | Some s1 ->
+          let e2', st2 = walk_exp env (Some s1) e2 in
+          begin match st2 with
+          | None -> ({ e with it = PrimE (OtherPrim p, [e1'; e2']) }, None)
+          | Some s2 ->
+            let p' =
+              if env.rewrite && can_elim_blob s2 e1' e2' width
+              then blob_load_unsafe_name p
+              else p
+            in
+            ({ e with it = PrimE (OtherPrim p', [e1'; e2']) }, Some s2)
+          end
+        end
       | OtherPrim "trap", es ->
         let es', _ = walk_exps env (Some s) es in
         ({ e with it = PrimE (p, es') }, None)
@@ -780,7 +831,7 @@ let rec walk_exp env st e =
     | DeclareE (id, t, e1) ->
       let typ = t in
       let new_val, new_arr =
-        if is_array_typ typ then None, Some { key = Some id; len = None }
+        if is_len_typ typ then None, Some { key = Some id; len = None }
         else Some (default_interval typ), None
       in
       let saved, s1 = rebind s id new_val new_arr in
@@ -805,7 +856,7 @@ let rec walk_exp env st e =
         List.fold_left (fun (saved, st) a ->
           let typ = a.note in
           let new_val, new_arr =
-            if is_array_typ typ then
+            if is_len_typ typ then
               None, Some { key = Some a.it; len = None }
             else
               Some (default_interval typ), None
@@ -916,7 +967,7 @@ and apply_assign env state le rhs =
   match le.it with
   | VarLE id ->
     let typ = le.note in
-    if is_array_typ typ then
+    if is_len_typ typ then
       let st = purge_key state id in
       let arr = make_arr_binding id (Some rhs) st in
       let vals = SM.remove id st.vals in
@@ -953,7 +1004,7 @@ and walk_dec env st d =
       | None -> ({ d with it = VarD (id, typ, e') }, None, [])
       | Some s1 ->
         let new_val, new_arr =
-          if is_array_typ typ then
+          if is_len_typ typ then
             None, Some (make_arr_binding id (Some e') s1)
           else
             let iv =
@@ -1035,6 +1086,7 @@ and walk_system env st { meta; preupgrade; postupgrade; heartbeat; timer; inspec
   | _ -> assert false
 
 let transform (cu, flavor) =
+  let cu = Inline_blob.transform cu in
   let mutable_ids = collect_mutables cu in
   let env = { mutable_ids; exits = SM.empty; rewrite = true } in
   let empty = { vals = SM.empty; arrs = SM.empty } in
@@ -1065,7 +1117,7 @@ let transform (cu, flavor) =
           | None -> None
           | Some s ->
             let new_val, new_arr =
-              if is_array_typ a.note then
+              if is_len_typ a.note then
                 None, Some { key = Some a.it; len = None }
               else Some (default_interval a.note), None
             in
