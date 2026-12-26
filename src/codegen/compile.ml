@@ -4495,14 +4495,6 @@ module Arr = struct
       idx env
   )
 
-  (* As above, but without a bounds check: the compiler has proved the index in bounds. *)
-  let idx_bigint_unsafe env =
-    Func.share_code2 Func.Never env "Array.idx_bigint_unsafe" (("array", I64Type), ("idx", I64Type)) [I64Type] (fun env get_array get_idx ->
-      get_array ^^ get_idx ^^
-      BigNum.to_word64 env ^^
-      unsafe_idx env
-  )
-
   let element_type env typ = match Type.promote typ with
      | Type.Array element_type -> element_type
      | _ -> assert false
@@ -11867,14 +11859,54 @@ let rec compile_lexp (env : E.t) ae lexp : G.t * SR.t * G.t =
 Traps or pushes the pointer to the element on the stack
 *)
 and compile_array_index env ae e1 e2 =
-    compile_exp_vanilla env ae e1 ^^ (* offset to array payload *)
-    compile_exp_vanilla env ae e2 ^^ (* idx *)
-    Arr.idx_bigint env
+    let array_code = compile_exp_vanilla env ae e1 in (* offset to array payload *)
+    let sr2, idx_code = compile_exp env ae e2 in (* idx *)
+    array_code ^^
+    match sr2 with
+    | SR.Const (Const.Lit (Const.BigInt n))
+      when Big_int.sign_big_int n >= 0 && Big_int.is_int_big_int n ->
+      (* Constant-fold the Nat index to an untagged word. *)
+      idx_code ^^
+      compile_unboxed_const (Int64.of_int (Big_int.int_of_big_int n)) ^^
+      Arr.idx env
+    | _ ->
+      idx_code ^^
+      StackRep.adjust env sr2 SR.Vanilla ^^
+      Arr.idx_bigint env
 
 and compile_array_index_unsafe env ae e1 e2 =
-    compile_exp_vanilla env ae e1 ^^ (* offset to array payload *)
-    compile_exp_vanilla env ae e2 ^^ (* idx *)
-    Arr.idx_bigint_unsafe env
+    let array_code = compile_exp_vanilla env ae e1 in (* offset to array payload *)
+    let sr2, idx_code = compile_exp env ae e2 in (* idx *)
+    array_code ^^
+    match sr2 with
+    | SR.Const (Const.Lit (Const.BigInt n))
+      when Big_int.sign_big_int n >= 0 && Big_int.is_int_big_int n ->
+      (* Constant-fold the Nat index to an untagged word. *)
+      idx_code ^^
+      compile_unboxed_const (Int64.of_int (Big_int.int_of_big_int n)) ^^
+      Arr.unsafe_idx env
+    | _ ->
+      (* The bounds check proved the index fits in the compact Nat range, so
+         it is guaranteed to be a tagged scalar. *)
+      idx_code ^^
+      StackRep.adjust env sr2 SR.Vanilla ^^
+      BitTagged.untag __LINE__ env Type.Nat ^^
+      Arr.unsafe_idx env
+
+and compile_array_load env ae elem_typ addr_code =
+    let elem_typ = Type.as_immut elem_typ in
+    match Type.normalize elem_typ with
+    | Type.Prim Type.Nat8 ->
+      (* Nat8 elements are stored with their payload in the high byte of the
+         tagged word, so load just that raw byte at offset 7 from the
+         (skewed) element pointer. *)
+      SR.UnboxedWord64 Type.Nat8,
+      addr_code ^^
+      G.i (Load {ty = I64Type; align = 0; offset = 8L;
+                 sz = Some Wasm_exts.Types.(Pack8, ZX)}) ^^
+      TaggedSmallWord.msb_adjust Type.Nat8
+    | _ ->
+      SR.Vanilla, addr_code ^^ load_ptr
 
 and compile_prim_invocation (env : E.t) ae p es at =
   (* for more concise code when all arguments and result use the same sr *)
@@ -12041,13 +12073,11 @@ and compile_prim_invocation (env : E.t) ae p es at =
       | SR.Const c, _ when e.note.Note.const -> Arr.Shared (StackRep.build_constant env c)
       | sr, code -> Arr.Code (code ^^ StackRep.adjust env sr SR.Vanilla)) es)
   | IdxPrim, [e1; e2] ->
-    SR.Vanilla,
-    compile_array_index env ae e1 e2 ^^
-    load_ptr
+    compile_array_load env ae (Arr.element_type env e1.note.Note.typ)
+      (compile_array_index env ae e1 e2)
   | IdxUnsafePrim, [e1; e2] ->
-    SR.Vanilla,
-    compile_array_index_unsafe env ae e1 e2 ^^
-    load_ptr
+    compile_array_load env ae (Arr.element_type env e1.note.Note.typ)
+      (compile_array_index_unsafe env ae e1 e2)
   (* NB: all these operations assume a valid array offset fits in a compact bignum *)
   | NextArrayOffset, [e] ->
     let one_untagged = Int64.shift_left 1L (64 - BitTagged.ubits_of Type.Int) in
@@ -12063,21 +12093,34 @@ and compile_prim_invocation (env : E.t) ae p es at =
     (* equate (without untagging) *)
     compile_comparison I64Op.Eq
   | DerefArrayOffset, [e1; e2] ->
-    SR.Vanilla,
     (* NB: no bounds check on index *)
-    compile_exp_vanilla env ae e1 ^^ (* skewed pointer to array *)
-    Tagged.load_forwarding_pointer env ^^
-    compile_exp_vanilla env ae e2 ^^ (* byte offset *)
-    BitTagged.untag __LINE__ env Type.Int ^^
-    (* TODO: Refactor 3L to use word_size *)
-    compile_shl_const 3L ^^ (* effectively a multiplication by word_size *)
-    (* Note: the below two lines compile to `i64.add; i64.load offset=OFFSET`
-       with `OFFSET = Arr.header_size * word_size + ptr_unskew`,
-       thus together also unskewing the pointer and skipping administrative
-       fields, effectively arriving at the desired element *)
-    G.i (Binary (Wasm_exts.Values.I64 I64Op.Add)) ^^
-    (* Not using Tagged.load_field since it is not a proper pointer to the array start *)
-    Heap.load_field Arr.header_size (* loads the element at the byte offset *)
+    let addr =
+      compile_exp_vanilla env ae e1 ^^ (* skewed pointer to array *)
+      Tagged.load_forwarding_pointer env ^^
+      compile_exp_vanilla env ae e2 ^^ (* byte offset *)
+      BitTagged.untag __LINE__ env Type.Int ^^
+      (* TODO: Refactor 3L to use word_size *)
+      compile_shl_const 3L ^^ (* effectively a multiplication by word_size *)
+      G.i (Binary (Wasm_exts.Values.I64 I64Op.Add))
+    in
+    let elem_typ =
+      Type.as_immut (Arr.element_type env e1.note.Note.typ)
+    in
+    begin match Type.normalize elem_typ with
+    | Type.Prim Type.Nat8 ->
+      SR.UnboxedWord64 Type.Nat8,
+      addr ^^
+      G.i (Load {
+        ty = I64Type; align = 0;
+        offset = Int64.add (Int64.mul Arr.header_size 8L) 8L;
+        sz = Some Wasm_exts.Types.(Pack8, ZX)}) ^^
+      TaggedSmallWord.msb_adjust Type.Nat8
+    | _ ->
+      SR.Vanilla,
+      addr ^^
+      (* Not using Tagged.load_field since it is not a proper pointer to the array start *)
+      Heap.load_field Arr.header_size (* loads the element at the byte offset *)
+    end
   | GetLastArrayOffset, [e] ->
     assert (BitTagged.can_tag_const Type.Int (Int64.sub Arr.max_array_size 1L));
     SR.Vanilla,
