@@ -826,7 +826,17 @@ let collect_mutables cu =
     List.iter dec ds;
     collect_mut_system add u
   end;
-  !mutable_ids
+  let all_mutables = !mutable_ids in
+  let f =
+    match cu with
+    | LibU (ds, e) ->
+      Freevars.(fst (decs ds) ++ exp e)
+    | ProgU ds ->
+      Freevars.(fst (decs ds))
+    | ActorU (args_opt, ds, fs, sys, _) ->
+      Freevars.(fst (decs ds) ++ fields fs ++ system sys)
+  in
+  SS.inter all_mutables (Freevars.captured_vars f)
 
 (* Walking / rewriting *)
 

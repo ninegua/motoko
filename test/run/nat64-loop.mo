@@ -33,3 +33,27 @@ let chunk = Prim.blobLoadNat64(data, 0);
 assert sumBlocks(data) == chunk +% chunk +% chunk +% chunk;
 assert sumBlocks("") == 0;
 assert sumBlocks("abcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyzabcdefghijk") == 0;
+
+func noop() : Nat64 { 0 };
+
+// CHECK-LABEL: func $sumBlocksWithCall
+// CHECK: loop
+// CHECK: i64.const 64
+// CHECK-NEXT: i64.add
+// CHECK-NOT: call $B_add
+// CHECK: i64.const 4611686018427387904
+func sumBlocksWithCall(data : Blob) : Nat64 {
+  let full : Nat = data.size() / 64 * 64;
+  assert (full <= data.size());
+  var o : Nat = 0;
+  var acc : Nat64 = 0;
+  while o + 64 <= full {
+    acc +%= noop();
+    acc +%= Prim.blobLoadNat64(data, o);
+    acc +%= Prim.blobLoadNat64(data, o + 8);
+    o += 64
+  };
+  acc
+};
+
+assert sumBlocksWithCall(data) == chunk +% chunk +% chunk +% chunk;
