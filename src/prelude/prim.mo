@@ -602,6 +602,27 @@ func Array_tabulateVar<T>(len : Nat, gen : Nat -> T) : [var T] {
   (prim "Array.tabulateVar" : <T>(Nat, Nat -> T) -> [var T]) <T>(len, gen);
 };
 
+// arrayCopy<A>(src, srcStart, dst, dstStart, len)
+//
+// Copies `len` elements from the source array `src`, starting at index
+// `srcStart`, to the destination mutable array `dst`, starting at index
+// `dstStart`.
+//
+// Arguments:
+// - `src`: source array (`[A]` or `[var A]`)
+// - `srcStart`: zero-based starting index in `src`
+// - `dst`: destination array (`[var A]`)
+// - `dstStart`: zero-based starting index in `dst`
+// - `len`: number of elements to copy
+//
+// All indices and `len` are `Nat`s. Both ranges must be in bounds, otherwise
+// the call traps with "Array index out of bounds". Overlapping ranges are
+// supported and behave as if the source range were copied to a temporary
+// array first.
+//
+// For convenience, the primitive also accepts `arrayCopy(dst, dstStart, src,
+// srcStart, len)` and `arrayCopy(src, dst, srcStart, dstStart, len)`; the
+// argument positions are recognized at runtime.
 func arrayCopy<A>(p0 : Any, p1 : Any, p2 : Any, p3 : Any, p4 : Any) : () {
   (prim "arrayCopy" : <A>(Any, Any, Any, Any, Any) -> ()) <A>(p0, p1, p2, p3, p4);
 };
