@@ -117,6 +117,7 @@ and lexp = (lexp', Type.typ) annotated_phrase
 and lexp' =
   | VarLE of id                                (* variable *)
   | IdxLE of exp * exp                         (* array indexing *)
+  | IdxUnsafeLE of exp * exp                   (* array indexing, bounds known *)
   | DotLE of exp * Type.lab                    (* object projection *)
 
 
@@ -136,6 +137,7 @@ and prim =
   | ActorDotPrim of Type.lab          (* actor field access *)
   | ArrayPrim of mut * Type.typ       (* array constructor *)
   | IdxPrim                           (* array indexing *)
+  | IdxUnsafePrim                     (* array indexing, bounds known *)
   | IdxBlobPrim                       (* blob indexing *)
   | BreakPrim of id                   (* break *)
   | RetPrim                           (* return *)
@@ -292,6 +294,7 @@ let map_prim t_typ t_lab p =
   | ActorDotPrim _ -> p
   | ArrayPrim (m, t) -> ArrayPrim (m, t_typ t)
   | IdxPrim
+  | IdxUnsafePrim
   | IdxBlobPrim
   | NextArrayOffset
   | EqArrayOffset

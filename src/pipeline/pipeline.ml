@@ -788,6 +788,9 @@ let async_lowering mode =
 let tailcall_optimization =
   transform_if "Tailcall optimization" Tailcall.transform
 
+let bounds_check_elimination =
+  transform_if "Bounds check elimination" Bounds.transform
+
 let typ_field_translation =
   transform_if "Erase type components" Erase_typ_field.transform
 
@@ -813,6 +816,7 @@ let ir_passes mode prog_ir name =
   let prog_ir = await_lowering !Flags.await_lowering prog_ir name in
   let prog_ir = async_lowering mode !Flags.async_lowering prog_ir name in
   let prog_ir = tailcall_optimization true prog_ir name in
+  let prog_ir = bounds_check_elimination true prog_ir name in
   analyze "constness analysis" Const.analyze prog_ir name;
   prog_ir
 

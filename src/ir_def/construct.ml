@@ -92,6 +92,7 @@ let primE prim es =
     | ICMethodNamePrim -> T.text
     | ICPerformGC -> T.unit
     | IdxPrim
+    | IdxUnsafePrim
     | DerefArrayOffset -> T.(as_immut (as_array_sub (List.hd es).note.Note.typ))
     | EqArrayOffset -> T.bool
     | NextArrayOffset -> T.nat

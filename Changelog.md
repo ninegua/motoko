@@ -4,6 +4,9 @@
 
 * motoko (`moc`)
 
+  * perf: array accesses with an index proven to be in bounds no longer perform
+    a bounds check.
+
   * `Nat32` and `Int32` values are kept as plain `i32` values in locals and
     across expressions, and only converted to the tagged 64-bit representation
     where they are stored on the heap or passed around. Shifts, rotations and

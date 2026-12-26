@@ -145,7 +145,8 @@ and exps es : f = unions exp es
 and lexp le : f = match le.it with
   | VarLE i              -> id i
   | DotLE (e1, _)        -> exp e1
-  | IdxLE (e1, e2)       -> exps [e1; e2]
+  | IdxLE (e1, e2)
+  | IdxUnsafeLE (e1, e2) -> exps [e1; e2]
 
 and case (c : case) = exp c.it.exp /// fd_of_defs (pat c.it.pat)
 
