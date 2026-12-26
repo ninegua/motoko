@@ -4100,40 +4100,49 @@ module Blob = struct
 
   (* Load a little-endian Nat8/16/32/64 from a blob at byte offset [idx],
      with a bounds check. *)
-  let load env ~checked ty get_blob get_idx =
-    let width, load =
+  let load env ~checked ?(offset = 0L) ?addr_idxs ty get_blob get_idx =
+    let width =
       match ty with
-      | Type.Nat8 ->
-        (1L,
-         G.i (Load {ty = I64Type; align = 0; offset = 0L;
-                    sz = Some Wasm_exts.Types.(Pack8, ZX)}) ^^
-         TaggedSmallWord.msb_adjust Type.Nat8)
-      | Type.Nat16 ->
-        (2L,
-         G.i (Load {ty = I64Type; align = 0; offset = 0L;
-                    sz = Some Wasm_exts.Types.(Pack16, ZX)}) ^^
-         TaggedSmallWord.msb_adjust Type.Nat16)
-      | Type.Nat32 ->
-        (4L,
-         G.i (Load {ty = I32Type; align = 0; offset = 0L; sz = None}))
-      | Type.Nat64 ->
-        (8L,
-         G.i (Load {ty = I64Type; align = 0; offset = 0L; sz = None}))
+      | Type.Nat8 -> 1L
+      | Type.Nat16 -> 2L
+      | Type.Nat32 -> 4L
+      | Type.Nat64 -> 8L
       | _ -> assert false
     in
+    let load_at offset =
+      match ty with
+      | Type.Nat8 ->
+        G.i (Load {ty = I64Type; align = 0; offset;
+                   sz = Some Wasm_exts.Types.(Pack8, ZX)}) ^^
+        TaggedSmallWord.msb_adjust Type.Nat8
+      | Type.Nat16 ->
+        G.i (Load {ty = I64Type; align = 0; offset;
+                   sz = Some Wasm_exts.Types.(Pack16, ZX)}) ^^
+        TaggedSmallWord.msb_adjust Type.Nat16
+      | Type.Nat32 ->
+        G.i (Load {ty = I32Type; align = 0; offset; sz = None})
+      | Type.Nat64 ->
+        G.i (Load {ty = I64Type; align = 0; offset; sz = None})
+      | _ -> assert false
+    in
+    let total_width = Int64.add width offset in
     (if checked then
-      get_blob ^^ len env ^^ compile_unboxed_const width ^^
+      get_blob ^^ len env ^^ compile_unboxed_const total_width ^^
       compile_comparison I64Op.LtU ^^
       E.then_trap_with env "Blob index out of bounds" ^^
       get_idx ^^
-      get_blob ^^ len env ^^ compile_sub_const width ^^
+      get_blob ^^ len env ^^ compile_sub_const total_width ^^
       compile_comparison I64Op.GtU ^^
       E.then_trap_with env "Blob index out of bounds"
      else G.nop) ^^
-    get_blob ^^ payload_ptr_unskewed env ^^
-    get_idx ^^
-    G.i (Binary (Wasm_exts.Values.I64 I64Op.Add)) ^^
-    load
+    let addr_idxs = Option.value addr_idxs ~default:[get_idx] in
+    let addr =
+      List.fold_left (fun code idx ->
+        code ^^ idx ^^
+        G.i (Binary (Wasm_exts.Values.I64 I64Op.Add))
+      ) (get_blob ^^ payload_ptr_unskewed env) addr_idxs
+    in
+    addr ^^ load_at offset
 
   let dyn_alloc_scratch env =
     let (set_len, get_len) = new_local env "len" in
@@ -12927,30 +12936,68 @@ and compile_prim_invocation env ae ?(note = Note.def) p es at =
       | _ -> SR.UnboxedWord64 ty
     in
     sr,
+    begin
     let (set_blob, get_blob) = new_local env "blob" in
-    let (set_idx, get_idx) = new_local env "idx" in
-    let sr1, idx_code = compile_exp env ae e1 in
-    let idx_code =
-      match sr1 with
-      | SR.Const (Const.Lit (Const.BigInt n))
-        when Big_int.sign_big_int n >= 0 && Big_int.is_int_big_int n ->
-        idx_code ^^
-        compile_unboxed_const (Int64.of_int (Big_int.int_of_big_int n))
-      | _ ->
-        idx_code ^^
-        if e1.note.Note.compact_nat then
-          StackRep.adjust env sr1 SR.UnboxedNat
-        else if checked then
-          StackRep.adjust env sr1 SR.Vanilla ^^
-          BigNum.to_word64_with env (Blob.lit env Tagged.T "Blob index out of bounds")
-        else
-          StackRep.adjust env sr1 SR.Vanilla ^^
-          BitTagged.untag __LINE__ env Type.Nat
+    let setup_blob = compile_exp_vanilla env ae e0 ^^ set_blob in
+    let split_index =
+      if e1.note.Note.compact_nat then
+        let leaves, const = flatten_nat_add e1 in
+        if List.for_all (fun leaf -> leaf.note.Note.compact_nat) leaves &&
+           Big_int.ge_big_int const Big_int.zero_big_int &&
+           Big_int.lt_big_int const (Big_int.power_int_positive_int 2 61)
+        then
+          Some (leaves, Big_int.int64_of_big_int const)
+        else None
+      else None
     in
-    compile_exp_vanilla env ae e0 ^^ set_blob ^^
-    idx_code ^^
-    set_idx ^^
-    Blob.load env ~checked ty get_blob get_idx
+    match split_index with
+    | Some (leaves, offset) when not checked ->
+      let addr_idxs =
+        List.map (fun leaf -> compile_exp_as env ae SR.UnboxedNat leaf) leaves
+      in
+      setup_blob ^^
+      Blob.load env ~checked:false ~offset ~addr_idxs ty get_blob G.nop
+    | Some (leaves, offset) ->
+      let (set_idx, get_idx) = new_local env "idx" in
+      let base_idx =
+        match leaves with
+        | [] -> compile_unboxed_const 0L
+        | first :: rest ->
+          List.fold_left (fun acc leaf ->
+            acc ^^
+            compile_exp_as env ae SR.UnboxedNat leaf ^^
+            G.i (Binary (Wasm_exts.Values.I64 I64Op.Add))
+          ) (compile_exp_as env ae SR.UnboxedNat first) rest
+      in
+      setup_blob ^^
+      base_idx ^^
+      set_idx ^^
+      Blob.load env ~checked:true ~offset ty get_blob get_idx
+    | None ->
+      let (set_idx, get_idx) = new_local env "idx" in
+      let sr1, idx_code = compile_exp env ae e1 in
+      let idx_code =
+        match sr1 with
+        | SR.Const (Const.Lit (Const.BigInt n))
+          when Big_int.sign_big_int n >= 0 && Big_int.is_int_big_int n ->
+          idx_code ^^
+          compile_unboxed_const (Int64.of_int (Big_int.int_of_big_int n))
+        | _ ->
+          idx_code ^^
+          if e1.note.Note.compact_nat then
+            StackRep.adjust env sr1 SR.UnboxedNat
+          else if checked then
+            StackRep.adjust env sr1 SR.Vanilla ^^
+            BigNum.to_word64_with env (Blob.lit env Tagged.T "Blob index out of bounds")
+          else
+            StackRep.adjust env sr1 SR.Vanilla ^^
+            BitTagged.untag __LINE__ env Type.Nat
+      in
+      setup_blob ^^
+      idx_code ^^
+      set_idx ^^
+      Blob.load env ~checked ty get_blob get_idx
+    end
 
   | OtherPrim "lsh_Nat", [e1; e2] ->
     SR.Vanilla,
