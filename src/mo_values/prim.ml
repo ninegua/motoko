@@ -388,6 +388,58 @@ let prim trap =
       Char.chr (Nat8.to_int (Value.as_nat8 !(Value.as_mut v)))
     ) (Array.to_seq (Value.as_array v)))))
 
+  | "arrayCopy" -> fun _ v k ->
+    (match Value.as_tup v with
+     | [a0; a1; a2; a3; a4] ->
+       let args = [|a0; a1; a2; a3; a4|] in
+       let arr_indices =
+         List.filter (fun i ->
+           match args.(i) with Value.Array _ -> true | _ -> false
+         ) [0;1;2;3;4]
+       in
+       let i1, i2, s1, s2, li =
+         match arr_indices with
+         | [0;2] -> (0,2,1,3,4)
+         | [0;1] -> (0,1,2,3,4)
+         | _ -> trap.trap "arrayCopy: invalid arguments"
+       in
+       let arr1 = Value.as_array args.(i1) in
+       let arr2 = Value.as_array args.(i2) in
+       let is_mut_array a =
+         Array.length a > 0 &&
+         match a.(0) with Value.Mut _ -> true | _ -> false
+       in
+       let src, dst, src_start_v, dst_start_v =
+         if is_mut_array arr1 && not (is_mut_array arr2)
+         then (arr2, arr1, args.(s2), args.(s1))
+         else (arr1, arr2, args.(s1), args.(s2))
+       in
+       let check_range start_v len =
+         let start = Int.to_big_int (as_int start_v) in
+         let count = Int.to_big_int (as_int args.(li)) in
+         let len = Big_int.big_int_of_int len in
+         if Big_int.lt_big_int start Big_int.zero_big_int
+            || Big_int.gt_big_int start len
+            || Big_int.gt_big_int count (Big_int.sub_big_int len start)
+         then trap.trap "Array index out of bounds"
+         else (Big_int.int_of_big_int start, Big_int.int_of_big_int count)
+       in
+       let src_start, count = check_range src_start_v (Array.length src) in
+       let dst_start, _ = check_range dst_start_v (Array.length dst) in
+       let tmp = Array.init count (fun j ->
+         match src.(src_start + j) with
+         | Value.Mut r -> !r
+         | x -> x) in
+       for j = 0 to count - 1 do
+         let x = tmp.(j) in
+         let d = dst_start + j in
+         match dst.(d) with
+         | Value.Mut r -> r := x
+         | _ -> dst.(d) <- x
+       done;
+       k unit
+     | _ -> assert false)
+
   (* calls never fail in the interpreter *)
   | "call_perform_status" -> fun _ v k -> k (Nat32 Nat32.zero)
   | "call_perform_message" -> fun _ v k -> k (Value.Text "")

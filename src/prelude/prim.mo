@@ -602,6 +602,10 @@ func Array_tabulateVar<T>(len : Nat, gen : Nat -> T) : [var T] {
   (prim "Array.tabulateVar" : <T>(Nat, Nat -> T) -> [var T]) <T>(len, gen);
 };
 
+func arrayCopy<A>(p0 : Any, p1 : Any, p2 : Any, p3 : Any, p4 : Any) : () {
+  (prim "arrayCopy" : <A>(Any, Any, Any, Any, Any) -> ()) <A>(p0, p1, p2, p3, p4);
+};
+
 func blobToArray(b : Blob) : [Nat8] = (prim "blobToArray" : (Blob) -> [Nat8]) b;
 func blobToArrayMut(b : Blob) : [var Nat8] = (prim "blobToArrayMut" : (Blob) -> [var Nat8]) b;
 func arrayToBlob(a : [Nat8]) : Blob = (prim "arrayToBlob" : [Nat8] -> Blob) a;
