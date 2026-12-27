@@ -12447,9 +12447,96 @@ and compile_nat_sum_vs_compact env ae ~arb_left arb bound op =
   if invert then base_code ^^ compile_test I64Op.Eqz else base_code
 
 
+and compile_array_lit_to_blob env ae pty big_endian es =
+  let width, eval_raw =
+    match pty with
+    | Type.Nat8 ->
+      (1, fun e ->
+        compile_exp_as env ae (SR.UnboxedWord64 Type.Nat8) e ^^
+        TaggedSmallWord.lsb_adjust Type.Nat8)
+    | Type.Nat16 ->
+      (2, fun e ->
+        compile_exp_as env ae (SR.UnboxedWord64 Type.Nat16) e ^^
+        TaggedSmallWord.lsb_adjust Type.Nat16)
+    | Type.Nat32 ->
+      (4, fun e ->
+        compile_exp_as env ae (SR.UnboxedWord32 Type.Nat32) e ^^
+        G.i (Convert (Wasm_exts.Values.I64 I64Op.ExtendUI32)))
+    | Type.Nat64 ->
+      (8, fun e ->
+        compile_exp_as env ae (SR.UnboxedWord64 Type.Nat64) e)
+    | _ -> assert false
+  in
+  let words =
+    List.map (fun e ->
+      let (set_w, get_w) = new_local env "word" in
+      (eval_raw e ^^ set_w, get_w)
+    ) es
+  in
+  let eval_all =
+    List.fold_left (fun code (set_w, _) -> code ^^ set_w) G.nop words
+  in
+  let byte_len = Int64.of_int (List.length es * width) in
+  let (set_blob, get_blob) = new_local env "blob" in
+  let (set_dst, get_dst) = new_local env "dst" in
+  let store_elem j get_w =
+    let offset = j * width in
+    if width = 1 then
+      get_dst ^^ get_w ^^
+      G.i (Store {ty = I64Type; align = 0; offset = Int64.of_int offset;
+                  sz = Some Wasm_exts.Types.Pack8})
+    else if big_endian then
+      let rec go b =
+        if b >= width then G.nop
+        else
+          let shift = 8 * (width - 1 - b) in
+          get_dst ^^
+          get_w ^^
+          (if shift = 0 then G.nop else compile_shrU_const (Int64.of_int shift)) ^^
+          compile_bitand_const 0xFFL ^^
+          G.i (Store {ty = I64Type; align = 0;
+                      offset = Int64.of_int (offset + b);
+                      sz = Some Wasm_exts.Types.Pack8}) ^^
+          go (b + 1)
+      in
+      go 0
+    else
+      match pty with
+      | Type.Nat16 ->
+        get_dst ^^ get_w ^^
+        G.i (Store {ty = I64Type; align = 0; offset = Int64.of_int offset;
+                    sz = Some Wasm_exts.Types.Pack16})
+      | Type.Nat32 ->
+        get_dst ^^ get_w ^^
+        G.i (Store {ty = I64Type; align = 0; offset = Int64.of_int offset;
+                    sz = Some Wasm_exts.Types.Pack32})
+      | Type.Nat64 ->
+        get_dst ^^ get_w ^^
+        G.i (Store {ty = I64Type; align = 0; offset = Int64.of_int offset;
+                    sz = None})
+      | _ -> assert false
+  in
+  let stores =
+    List.mapi (fun j (_, get_w) -> store_elem j get_w) words
+    |> List.fold_left (^^) G.nop
+  in
+  eval_all ^^
+  Blob.alloc env Tagged.B (compile_unboxed_const byte_len) ^^
+  set_blob ^^
+  get_blob ^^ Blob.payload_ptr_unskewed env ^^ set_dst ^^
+  stores ^^
+  get_blob
+
 and compile_prim_invocation env ae ?(note = Note.def) p es at =
   (* for more concise code when all arguments and result use the same sr *)
   let const_sr sr inst = sr, G.concat_map (compile_exp_as env ae sr) es ^^ inst in
+  let rec array_literal_exps e =
+    match e.it with
+    | PrimE (ArrayPrim _, arr_es) -> Some arr_es
+    | PrimE (CastPrim _, [e1]) -> array_literal_exps e1
+    | BlockE ([], e1) -> array_literal_exps e1
+    | _ -> None
+  in
 
   begin match p, es with
   (* Calls *)
@@ -13917,9 +14004,17 @@ and compile_prim_invocation env ae ?(note = Note.def) p es at =
   | OtherPrim "blobToArrayMut", e ->
     const_sr SR.Vanilla (Arr.ofBlob env Tagged.M)
 
+  | OtherPrim ("arrayToBlob" | "arrayMutToBlob"), [e0] ->
+    begin match array_literal_exps e0 with
+    | Some arr_es when List.length arr_es <= 8 ->
+      SR.Vanilla, compile_array_lit_to_blob env ae Type.Nat8 false arr_es
+    | _ ->
+      const_sr SR.Vanilla (Arr.toBlob env)
+    end
+
   | OtherPrim ("arrayNat16ToBlobBE" | "arrayNat16ToBlobLE"
               | "arrayNat32ToBlobBE" | "arrayNat32ToBlobLE"
-              | "arrayNat64ToBlobBE" | "arrayNat64ToBlobLE" as p), e ->
+              | "arrayNat64ToBlobBE" | "arrayNat64ToBlobLE" as p), [e0] ->
     let pty, big_endian =
       match p with
       | "arrayNat16ToBlobBE" -> Type.Nat16, true
@@ -13930,10 +14025,12 @@ and compile_prim_invocation env ae ?(note = Note.def) p es at =
       | "arrayNat64ToBlobLE" -> Type.Nat64, false
       | _ -> assert false
     in
-    const_sr SR.Vanilla (Arr.toNatBlob env pty big_endian)
-
-  | OtherPrim ("arrayToBlob" | "arrayMutToBlob"), e ->
-    const_sr SR.Vanilla (Arr.toBlob env)
+    begin match array_literal_exps e0 with
+    | Some arr_es when List.length arr_es <= 8 ->
+      SR.Vanilla, compile_array_lit_to_blob env ae pty big_endian arr_es
+    | _ ->
+      const_sr SR.Vanilla (Arr.toNatBlob env pty big_endian)
+    end
 
   | OtherPrim "canister_subnet", [] ->
     SR.Vanilla, IC.get_subnet_reference env
