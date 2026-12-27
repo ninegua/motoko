@@ -4,6 +4,10 @@
 
 * motoko (`moc`)
 
+  * feat: add `Prim.arrayNat16ToBlobBE`/`LE`, `Prim.arrayNat32ToBlobBE`/`LE`
+    and `Prim.arrayNat64ToBlobBE`/`LE` to encode `Nat16`, `Nat32` and `Nat64`
+    arrays as big- or little-endian `Blob`s.
+
   * feat: add `Prim.blobLoadNat8`, `blobLoadNat16`, `blobLoadNat32` and
     `blobLoadNat64` to load little-endian words from a `Blob`.
 

@@ -103,6 +103,25 @@ let num_conv_wrap_prim trap t1 t2 =
 (* Compiled code traps from this length on *)
 let max_array_length = Nat.pow (Nat.of_int 2) (Nat.of_int 48)
 
+let array_nat_to_blob ~width ~big_endian to_big_int v =
+  let a = Value.as_array v in
+  let buf = Buffer.create (Array.length a * width) in
+  Array.iter (fun x ->
+    let n = to_big_int x in
+    for i = 0 to width - 1 do
+      let shift = if big_endian then 8 * (width - 1 - i) else 8 * i in
+      let byte =
+        Big_int.int_of_big_int
+          (Big_int.and_big_int
+             (Big_int.shift_right_big_int n shift)
+             (Big_int.big_int_of_int 0xFF))
+      in
+      Buffer.add_char buf (Char.chr byte)
+    done
+  ) a;
+  Blob (Buffer.contents buf)
+
+
 let prim trap =
   let via_float f v = Float.(Float (of_float (f (to_float (as_float v))))) in
   let via_float2 f v w = Float.(Float (of_float (f (to_float (as_float v)) (to_float (as_float w))))) in
@@ -410,6 +429,24 @@ let prim trap =
     k (Array (Array.of_seq (Seq.map (fun c ->
       Mut (ref (Nat8 (Nat8.of_int (Char.code c))))
     ) (String.to_seq (Value.as_blob v)))))
+  | "arrayNat16ToBlobBE" -> fun _ v k ->
+    k (array_nat_to_blob ~width:2 ~big_endian:true
+         (fun x -> Nat16.to_big_int (as_nat16 x)) v)
+  | "arrayNat16ToBlobLE" -> fun _ v k ->
+    k (array_nat_to_blob ~width:2 ~big_endian:false
+         (fun x -> Nat16.to_big_int (as_nat16 x)) v)
+  | "arrayNat32ToBlobBE" -> fun _ v k ->
+    k (array_nat_to_blob ~width:4 ~big_endian:true
+         (fun x -> Nat32.to_big_int (as_nat32 x)) v)
+  | "arrayNat32ToBlobLE" -> fun _ v k ->
+    k (array_nat_to_blob ~width:4 ~big_endian:false
+         (fun x -> Nat32.to_big_int (as_nat32 x)) v)
+  | "arrayNat64ToBlobBE" -> fun _ v k ->
+    k (array_nat_to_blob ~width:8 ~big_endian:true
+         (fun x -> Nat64.to_big_int (as_nat64 x)) v)
+  | "arrayNat64ToBlobLE" -> fun _ v k ->
+    k (array_nat_to_blob ~width:8 ~big_endian:false
+         (fun x -> Nat64.to_big_int (as_nat64 x)) v)
   | "arrayToBlob" -> fun _ v k ->
     k (Blob (String.of_seq (Seq.map (fun v ->
       Char.chr (Nat8.to_int (Value.as_nat8 v))

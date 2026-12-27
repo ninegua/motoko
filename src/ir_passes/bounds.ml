@@ -158,6 +158,21 @@ let rec arr_ref_of_exp state e =
     { key = None; len = Some (Big_int.big_int_of_int (String.length s)) }
   | PrimE (OtherPrim ("arrayToBlob" | "arrayMutToBlob"), [arr]) ->
     arr_ref_of_exp state arr
+  | PrimE (OtherPrim ("arrayNat16ToBlobBE" | "arrayNat16ToBlobLE"
+                     | "arrayNat32ToBlobBE" | "arrayNat32ToBlobLE"
+                     | "arrayNat64ToBlobBE" | "arrayNat64ToBlobLE" as p), [arr]) ->
+    let width =
+      match p with
+      | "arrayNat16ToBlobBE" | "arrayNat16ToBlobLE" -> 2
+      | "arrayNat32ToBlobBE" | "arrayNat32ToBlobLE" -> 4
+      | _ -> 8
+    in
+    let len =
+      match (arr_ref_of_exp state arr).len with
+      | Some l -> Some (Big_int.mult_big_int l (Big_int.big_int_of_int width))
+      | None -> None
+    in
+    { key = None; len }
   | VarE (_, id) ->
     begin match SM.find_opt id state.arrs with
     | Some r -> r
