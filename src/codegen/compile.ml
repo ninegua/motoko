@@ -4815,6 +4815,75 @@ module Arr = struct
       get_r
     )
 
+  let toNatBlob env pty big_endian =
+    let width_i =
+      match pty with
+      | Type.Nat16 -> 2
+      | Type.Nat32 -> 4
+      | Type.Nat64 -> 8
+      | _ -> assert false
+    in
+    let width = Int64.of_int width_i in
+    let name =
+      Printf.sprintf "Arr.toBlob%s%d"
+        (if big_endian then "BE" else "LE") (width_i * 8)
+    in
+    Func.share_code1 Func.Always env name ("array", I64Type) [I64Type] (fun env get_a ->
+      let (set_bytes, get_bytes) = new_local env "bytes" in
+      let (set_r, get_r) = new_local env "r" in
+      let (set_dst, get_dst) = new_local env "dst" in
+      let (set_word, get_word) = new_local env "word" in
+      get_a ^^ len env ^^ compile_mul_const width ^^ set_bytes ^^
+      Blob.alloc env Tagged.B get_bytes ^^ set_r ^^
+      get_r ^^ Blob.payload_ptr_unskewed env ^^ set_dst ^^
+      iterate env get_a (fun get_ptr ->
+        let load_word =
+          match pty with
+          | Type.Nat16 ->
+            get_ptr ^^ load_ptr ^^ TaggedSmallWord.lsb_adjust Type.Nat16
+          | Type.Nat32 ->
+            get_ptr ^^ load_ptr ^^ TaggedSmallWord.lsb_adjust Type.Nat32
+          | Type.Nat64 ->
+            get_ptr ^^ load_ptr ^^ BoxedWord64.unbox env Type.Nat64
+          | _ -> assert false
+        in
+        let stores =
+          if big_endian then
+            let rec go i =
+              if i >= width_i then G.nop
+              else
+                let shift = 8 * (width_i - 1 - i) in
+                get_dst ^^
+                get_word ^^
+                (if shift = 0 then G.nop else compile_shrU_const (Int64.of_int shift)) ^^
+                compile_bitand_const 0xFFL ^^
+                G.i (Store {ty = I64Type; align = 0; offset = Int64.of_int i;
+                            sz = Some Wasm_exts.Types.Pack8}) ^^
+                go (i + 1)
+            in
+            go 0
+          else
+            match pty with
+            | Type.Nat16 ->
+              get_dst ^^ get_word ^^
+              G.i (Store {ty = I64Type; align = 0; offset = 0L;
+                          sz = Some Wasm_exts.Types.Pack16})
+            | Type.Nat32 ->
+              get_dst ^^ get_word ^^
+              G.i (Store {ty = I64Type; align = 0; offset = 0L;
+                          sz = Some Wasm_exts.Types.Pack32})
+            | Type.Nat64 ->
+              get_dst ^^ get_word ^^
+              G.i (Store {ty = I64Type; align = 0; offset = 0L; sz = None})
+            | _ -> assert false
+        in
+        load_word ^^ set_word ^^
+        stores ^^
+        get_dst ^^ compile_add_const width ^^ set_dst
+      ) ^^
+      get_r
+    )
+
 end (* Array *)
 
 module Tuple = struct
@@ -13639,6 +13708,21 @@ and compile_prim_invocation env ae ?(note = Note.def) p es at =
     const_sr SR.Vanilla (Arr.ofBlob env Tagged.I)
   | OtherPrim "blobToArrayMut", e ->
     const_sr SR.Vanilla (Arr.ofBlob env Tagged.M)
+
+  | OtherPrim ("arrayNat16ToBlobBE" | "arrayNat16ToBlobLE"
+              | "arrayNat32ToBlobBE" | "arrayNat32ToBlobLE"
+              | "arrayNat64ToBlobBE" | "arrayNat64ToBlobLE" as p), e ->
+    let pty, big_endian =
+      match p with
+      | "arrayNat16ToBlobBE" -> Type.Nat16, true
+      | "arrayNat16ToBlobLE" -> Type.Nat16, false
+      | "arrayNat32ToBlobBE" -> Type.Nat32, true
+      | "arrayNat32ToBlobLE" -> Type.Nat32, false
+      | "arrayNat64ToBlobBE" -> Type.Nat64, true
+      | "arrayNat64ToBlobLE" -> Type.Nat64, false
+      | _ -> assert false
+    in
+    const_sr SR.Vanilla (Arr.toNatBlob env pty big_endian)
 
   | OtherPrim ("arrayToBlob" | "arrayMutToBlob"), e ->
     const_sr SR.Vanilla (Arr.toBlob env)

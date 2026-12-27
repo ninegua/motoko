@@ -613,6 +613,30 @@ func blobToArrayMut(b : Blob) : [var Nat8] = (prim "blobToArrayMut" : (Blob) -> 
 func arrayToBlob(a : [Nat8]) : Blob = (prim "arrayToBlob" : [Nat8] -> Blob) a;
 func arrayMutToBlob(a : [var Nat8]) : Blob = (prim "arrayMutToBlob" : [var Nat8] -> Blob) a;
 
+// arrayNat16ToBlobBE(a)
+//
+// Converts an array of `Nat16` values to a `Blob` of length `2 * a.size()`,
+// encoding each element in big-endian (most significant byte first) order.
+// The little-endian variant is `arrayNat16ToBlobLE`.
+func arrayNat16ToBlobBE(a : [Nat16]) : Blob = (prim "arrayNat16ToBlobBE" : [Nat16] -> Blob) a;
+func arrayNat16ToBlobLE(a : [Nat16]) : Blob = (prim "arrayNat16ToBlobLE" : [Nat16] -> Blob) a;
+
+// arrayNat32ToBlobBE(a)
+//
+// Converts an array of `Nat32` values to a `Blob` of length `4 * a.size()`,
+// encoding each element in big-endian (most significant byte first) order.
+// The little-endian variant is `arrayNat32ToBlobLE`.
+func arrayNat32ToBlobBE(a : [Nat32]) : Blob = (prim "arrayNat32ToBlobBE" : [Nat32] -> Blob) a;
+func arrayNat32ToBlobLE(a : [Nat32]) : Blob = (prim "arrayNat32ToBlobLE" : [Nat32] -> Blob) a;
+
+// arrayNat64ToBlobBE(a)
+//
+// Converts an array of `Nat64` values to a `Blob` of length `8 * a.size()`,
+// encoding each element in big-endian (most significant byte first) order.
+// The little-endian variant is `arrayNat64ToBlobLE`.
+func arrayNat64ToBlobBE(a : [Nat64]) : Blob = (prim "arrayNat64ToBlobBE" : [Nat64] -> Blob) a;
+func arrayNat64ToBlobLE(a : [Nat64]) : Blob = (prim "arrayNat64ToBlobLE" : [Nat64] -> Blob) a;
+
 // Error codes, as laid out by `Type.catchErrorCodes` (type.ml). Equal to `@ErrorCode`
 // (internals.mo), as test/run/prim-error-code.mo checks; aliasing it here would show up in signatures
 type ErrorCode = {
