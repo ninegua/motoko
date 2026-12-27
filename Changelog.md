@@ -21,6 +21,10 @@
     involving bounded values, and array/blob lengths are tagged directly
     instead of going through the bigint conversion helper.
 
+  * perf: array-to-blob conversions of literal arrays of up to 8 elements are
+    unrolled at compile time, avoiding the conversion loop and temporary
+    array allocation.
+
   * perf: `Nat` addition chains are canonicalized to left-associated sums with
     constant terms last, exposing common subexpressions such as `a + b`.
 

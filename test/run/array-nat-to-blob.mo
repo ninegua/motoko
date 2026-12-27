@@ -62,3 +62,42 @@ let e16dynbe : Blob = "\12\34\AB\CD";
 let e16dynle : Blob = "\34\12\CD\AB";
 assert Prim.arrayNat16ToBlobBE(dynamic16(0x1234)) == e16dynbe;
 assert Prim.arrayNat16ToBlobLE(dynamic16(0x1234)) == e16dynle;
+
+// Small literal arrays are converted without a loop.
+// CHECK-LABEL: func $lit8
+// CHECK-NOT: loop
+// CHECK: i64.store8
+// CHECK: i64.store8 offset=7
+// CHECK-NOT: loop
+// CHECK: local.get $blob
+func lit8() : Blob {
+  Prim.arrayToBlob([1, 2, 3, 4, 5, 6, 7, 8])
+};
+
+assert lit8() == "\01\02\03\04\05\06\07\08";
+
+// CHECK-LABEL: func $lit32
+// CHECK-NOT: loop
+// CHECK: i64.store8
+// CHECK: i64.store8 offset=7
+// CHECK-NOT: loop
+// CHECK: local.get $blob
+func lit32() : Blob {
+  Prim.arrayNat32ToBlobBE([0x11223344, 0x55667788])
+};
+
+assert lit32() == "\11\22\33\44\55\66\77\88";
+
+// Runtime element expressions are still evaluated left-to-right.
+var calls = 0;
+func tick(x : Nat8) : Nat8 {
+  calls += 1;
+  x
+};
+
+let ticked = Prim.arrayToBlob([tick(10), tick(20), tick(30)]);
+assert calls == 3;
+assert ticked == "\0A\14\1E";
+
+let big = Prim.arrayToBlob([1, 2, 3, 4, 5, 6, 7, 8, 9]);
+assert big == "\01\02\03\04\05\06\07\08\09";
